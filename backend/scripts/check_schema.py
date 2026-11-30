@@ -118,8 +118,10 @@ for table, expected_cols in EXPECTED.items():
     else:
         ok = False
         print(f"  ⚠️  {table}")
-        if missing: print(f"      missing: {sorted(missing)}")
-        if extra:   print(f"      extra:   {sorted(extra)}")
+        if missing:
+            print(f"      missing: {sorted(missing)}")
+        if extra:
+            print(f"      extra:   {sorted(extra)}")
 
 stale_tables = set(present_tables) - set(EXPECTED.keys())
 if stale_tables:

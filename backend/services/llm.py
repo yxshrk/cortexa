@@ -28,11 +28,11 @@ underlying SDK directly, so swapping providers is a one-file change.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from openai import AsyncOpenAI, NotFoundError
 
@@ -44,6 +44,10 @@ PRIMARY_MODEL = "gpt-5"
 FALLBACK_MODEL = "gpt-4.1"
 DEFAULT_REASONING_EFFORT = "low"
 DEFAULT_MAX_TOKENS = 4096
+# Per-attempt timeout. The SDK default is 10 minutes, which would let one hung
+# call stall a background run for most of an hour across retries.
+REQUEST_TIMEOUT_S = 120.0
+MAX_RETRIES = 2
 
 EmitFn = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -59,7 +63,9 @@ def get_client() -> AsyncOpenAI:
         s = get_settings()
         if not s.openai_key:
             raise RuntimeError("OPENAI_KEY not set; cannot call LLM.")
-        _client = AsyncOpenAI(api_key=s.openai_key)
+        _client = AsyncOpenAI(
+            api_key=s.openai_key, timeout=REQUEST_TIMEOUT_S, max_retries=MAX_RETRIES
+        )
     return _client
 
 
@@ -75,8 +81,7 @@ async def _maybe_emit(emit: EmitFn | None, event: dict[str, Any]) -> None:
 
 def _is_reasoning_capable(model: str) -> bool:
     # gpt-5 family + o-series support reasoning_effort. gpt-4.1 does not.
-    m = model.lower()
-    return m.startswith("gpt-5") or m.startswith("o1") or m.startswith("o3") or m.startswith("o4")
+    return model.lower().startswith(("gpt-5", "o1", "o3", "o4"))
 
 
 def _build_kwargs(
@@ -273,17 +278,3 @@ async def _emit_reasoning_if_any(
             )
     except Exception as e:  # noqa: BLE001
         log.debug("reasoning probe failed: %s", e)
-
-
-# Convenience: synchronous emit wrapper for callers that already have a sync
-# context. Schedules the awaitable on a fresh event loop only if there isn't
-# one running.
-def make_sync_emit(emit: EmitFn) -> Callable[[dict[str, Any]], None]:
-    def _sync_emit(event: dict[str, Any]) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            asyncio.run(emit(event))
-            return
-        loop.create_task(emit(event))
-    return _sync_emit

@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from datetime import date, datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -24,7 +24,7 @@ from pydantic import BaseModel
 from supabase import Client
 
 from dependencies import get_supabase, require_demo_token
-from services import embeddings, hyperspell, progress, supabase_writer
+from services import embeddings, hyperspell, progress, runs, supabase_writer
 
 router = APIRouter(prefix="/ingest", tags=["ingest"])
 log = logging.getLogger(__name__)
@@ -40,13 +40,7 @@ PCT_UPSERT_END = 95
 PCT_DONE = 100
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _is_unique_violation(err: Exception) -> bool:
-    text = repr(err).lower()
-    return "23505" in text or "duplicate key" in text or "unique constraint" in text
+RUN_KIND = "ingest"
 
 
 class IngestBody(BaseModel):
@@ -140,61 +134,42 @@ async def ingest_hyperspell(
 
     Idempotent via the partial unique index ``generation_runs_one_active_uniq``
     on ``(project_id, week_start, kind)`` for ``status in ('queued','running')``.
+    Ingest runs are keyed by today's UTC date in ``week_start``, so in practice
+    that's one active ingest per project per day.
     """
-    project = supabase_writer.get_project(sb, body.projectId)
+    project = await asyncio.to_thread(supabase_writer.get_project, sb, body.projectId)
     if not project:
         raise HTTPException(404, f"project {body.projectId} not found")
 
     user_id = project.get("hyperspell_user_id") or f"pri-{body.projectId}"
     if not project.get("hyperspell_user_id"):
-        supabase_writer.set_hyperspell_user_id(sb, body.projectId, user_id)
-
-    started_at = _now_iso()
-    today = datetime.now(timezone.utc).date()
-
-    try:
-        run = (
-            sb.table("generation_runs")
-            .insert(
-                {
-                    "project_id": body.projectId,
-                    "kind": "ingest",
-                    "week_start": today.isoformat(),
-                    "idempotency_key": str(uuid4()),
-                    "status": "running",
-                    "started_at": started_at,
-                }
-            )
-            .execute()
+        await asyncio.to_thread(
+            supabase_writer.set_hyperspell_user_id, sb, body.projectId, user_id
         )
-        run_row = (run.data or [{}])[0]
-        run_id = run_row.get("id")
-        if not run_id:
-            raise HTTPException(500, "generation_runs insert returned no id")
-    except HTTPException:
-        raise
-    except Exception as e:  # noqa: BLE001
-        if _is_unique_violation(e):
-            existing = (
-                sb.table("generation_runs")
-                .select("id,status")
-                .eq("project_id", body.projectId)
-                .eq("kind", "ingest")
-                .in_("status", ["queued", "running"])
-                .limit(1)
-                .execute()
-            )
-            row = (existing.data or [{}])[0]
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "runId": row.get("id"),
-                    "status": row.get("status") or "running",
-                    "message": "another ingest is already in flight for this project",
-                },
-            )
-        log.exception("generation_runs insert (kind=ingest) failed")
-        raise HTTPException(500, f"generation_runs insert failed: {e}")
+
+    # Release the index slot held by any run orphaned by a restart/crash.
+    await asyncio.to_thread(
+        runs.reap_stale_runs, sb, project_id=body.projectId, kind=RUN_KIND
+    )
+
+    started_at = runs.now_iso()
+    try:
+        run_id = await asyncio.to_thread(_insert_run, sb, body.projectId, started_at)
+    except Exception as e:
+        if not runs.is_unique_violation(e):
+            log.exception("generation_runs insert (kind=ingest) failed")
+            raise HTTPException(500, f"generation_runs insert failed: {e}") from e
+        existing = await asyncio.to_thread(
+            runs.select_active_run, sb, project_id=body.projectId, kind=RUN_KIND
+        )
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "runId": existing.get("id") if existing else None,
+                "status": existing.get("status") if existing else "running",
+                "message": "another ingest is already in flight for this project",
+            },
+        ) from e
 
     bg.add_task(
         _run_ingest_pipeline_safe,
@@ -228,14 +203,22 @@ async def _run_ingest_pipeline_safe(
                 "percent": PCT_LOAD_START,
             }
         )
-        await _run_ingest_pipeline(
-            sb=sb,
-            project_id=project_id,
-            run_id=run_id,
-            hyperspell_user_id=hyperspell_user_id,
-            emit=emit,
+        await asyncio.wait_for(
+            _run_ingest_pipeline(
+                sb=sb,
+                project_id=project_id,
+                run_id=run_id,
+                hyperspell_user_id=hyperspell_user_id,
+                emit=emit,
+            ),
+            timeout=runs.MAX_RUN_DURATION.total_seconds(),
         )
-    except Exception as e:  # noqa: BLE001
+    except TimeoutError:
+        log.error("ingest pipeline exceeded %s (run=%s)", runs.MAX_RUN_DURATION, run_id)
+        msg = f"Ingest exceeded {runs.MAX_RUN_DURATION} and was stopped"
+        await emit({"phase": "finalize", "kind": "error", "message": msg})
+        await asyncio.to_thread(runs.mark_run_error, sb, run_id, msg)
+    except Exception as e:
         log.exception("ingest pipeline failed")
         try:
             await emit(
@@ -246,7 +229,7 @@ async def _run_ingest_pipeline_safe(
                 }
             )
         finally:
-            await asyncio.to_thread(_mark_run_error, sb, run_id, str(e))
+            await asyncio.to_thread(runs.mark_run_error, sb, run_id, str(e))
 
 
 async def _run_ingest_pipeline(
@@ -353,17 +336,7 @@ async def _run_ingest_pipeline(
     )
 
     if not all_items:
-        await asyncio.to_thread(
-            _finish_run,
-            sb,
-            run_id,
-            metrics={
-                "documents_total": 0,
-                "sources_attempted": len(DB_SOURCES),
-                "sources_with_errors": len(errors),
-                "by_source_pull": source_pull_stats,
-            },
-        )
+        await asyncio.to_thread(runs.finish_run, sb, run_id)
         await emit(
             {
                 "phase": "finalize",
@@ -387,13 +360,13 @@ async def _run_ingest_pipeline(
     texts = [hyperspell.build_embedding_text(it.full_text) for it in all_items]
     try:
         vectors = await embeddings.embed_many(texts)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         await emit({"phase": "embed", "kind": "error", "message": f"Embedding failed: {e}"})
         raise
 
     # Build chunking stats while the embedding response is still warm.
     row_text_stats: list[dict[str, Any]] = []
-    for it, emb_text in zip(all_items, texts):
+    for it, emb_text in zip(all_items, texts, strict=True):
         stats = hyperspell.chunking_stats(it.full_text, emb_text)
         stats["source"] = it.source
         stats["snippet_chars"] = len((it.snippet or "")[:500])
@@ -423,7 +396,7 @@ async def _run_ingest_pipeline(
 
     # ── upsert ───────────────────────────────────────────────────────────────
     rows: list[dict[str, Any]] = []
-    for it, vec in zip(all_items, vectors):
+    for it, vec in zip(all_items, vectors, strict=True):
         content_hash = hashlib.sha256(it.full_text.encode("utf-8")).hexdigest()
         rows.append(
             {
@@ -441,6 +414,12 @@ async def _run_ingest_pipeline(
                 "embedding": vec,
             }
         )
+        # ts drives the weekly window and recency ranking, so it should be when
+        # the document changed, not when we happened to ingest it. Undated
+        # documents keep the insert default (first-seen time) and are never
+        # re-dated on later syncs.
+        if doc_ts := (it.source_updated_at or it.source_created_at):
+            rows[-1]["ts"] = doc_ts
 
     await emit(
         {
@@ -466,7 +445,7 @@ async def _run_ingest_pipeline(
 
     # ── finalize ─────────────────────────────────────────────────────────────
     metrics = _build_ingest_metrics(row_text_stats, source_pull_stats, errors)
-    await asyncio.to_thread(_finish_run, sb, run_id, metrics=metrics)
+    await asyncio.to_thread(runs.finish_run, sb, run_id)
     await emit(
         {
             "phase": "finalize",
@@ -485,19 +464,26 @@ async def _run_ingest_pipeline(
     )
 
 
-def _finish_run(sb: Client, run_id: str, *, metrics: dict[str, Any]) -> None:
-    sb.table("generation_runs").update(
-        {"status": "ready", "finished_at": _now_iso()}
-    ).eq("id", run_id).execute()
-
-
-def _mark_run_error(sb: Client, run_id: str, msg: str) -> None:
-    try:
-        sb.table("generation_runs").update(
-            {"status": "error", "error": msg[:1000], "finished_at": _now_iso()}
-        ).eq("id", run_id).execute()
-    except Exception as e:  # noqa: BLE001
-        log.warning("failed to mark generation_runs.error: %s", e)
+def _insert_run(sb: Client, project_id: str, started_at: str) -> str:
+    rows = (
+        sb.table("generation_runs")
+        .insert(
+            {
+                "project_id": project_id,
+                "kind": RUN_KIND,
+                "week_start": datetime.now(UTC).date().isoformat(),
+                "idempotency_key": str(uuid4()),
+                "status": "running",
+                "started_at": started_at,
+            }
+        )
+        .execute()
+        .data
+        or []
+    )
+    if not rows or not rows[0].get("id"):
+        raise RuntimeError("generation_runs insert returned no id")
+    return str(rows[0]["id"])
 
 
 def _build_ingest_metrics(

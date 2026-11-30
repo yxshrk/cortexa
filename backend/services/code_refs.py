@@ -79,7 +79,7 @@ async def get_code_refs(
             )
             if refs:
                 return refs
-        except asyncio.TimeoutError:
+        except TimeoutError:
             log.info("Hyperspell GitHub search timed out for %r", query)
         except Exception as e:  # noqa: BLE001
             log.warning("Hyperspell GitHub search failed: %s", e)

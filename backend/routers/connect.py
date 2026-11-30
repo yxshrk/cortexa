@@ -75,10 +75,10 @@ def connect_start(
         url = hyperspell.connect_url(user_id, body.source, redirect_url=body.redirectUrl)
     except ValueError as e:
         # Programmer error — unsupported source slipped past the guard above.
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     except Exception as e:
         log.exception("connect_url failed")
-        raise HTTPException(502, f"hyperspell connect failed: {e}")
+        raise HTTPException(502, f"hyperspell connect failed: {e}") from e
 
     # OAuth completion will (eventually) flip this project's connection state.
     # Bust the 30s cache so /connect/status doesn't lie until it expires.
@@ -110,7 +110,7 @@ def connect_status(projectId: str, sb: Client = Depends(get_supabase)) -> dict[s
     if user_id:
         try:
             sdk_status = hyperspell.list_connections(user_id)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             log.warning("list_connections failed: %s", e)
 
     # Heuristic: presence of any project_context row from a source ⇒ connected.
@@ -143,7 +143,7 @@ async def list_integrations(
         return await hyperspell.list_integrations(user_id)
     except Exception as e:
         log.warning("integrations.list failed: %s", e)
-        raise HTTPException(502, f"hyperspell integrations.list failed: {e}")
+        raise HTTPException(502, f"hyperspell integrations.list failed: {e}") from e
 
 
 # ─── /connect/revoke ──────────────────────────────────────────────────────────
@@ -183,7 +183,7 @@ async def revoke_connection(
         )
     except Exception as e:
         log.warning("connections.list failed during revoke: %s", e)
-        raise HTTPException(502, f"hyperspell connections.list failed: {e}")
+        raise HTTPException(502, f"hyperspell connections.list failed: {e}") from e
     if not connection_id:
         raise HTTPException(404, f"no connected {body.source} found")
 
@@ -193,7 +193,7 @@ async def revoke_connection(
         )
     except Exception as e:
         log.exception("connections.revoke failed")
-        raise HTTPException(502, f"hyperspell revoke failed: {e}")
+        raise HTTPException(502, f"hyperspell revoke failed: {e}") from e
 
     _status_cache.pop(body.projectId, None)
     return {"revoked": True, "source": body.source, "connection_id": connection_id, "result": result}

@@ -9,7 +9,7 @@ client to create + end meetings, so the Meeting Notes UI can offer a
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 class StartMeetingBody(BaseModel):
@@ -65,9 +65,9 @@ def start_meeting(
     }
     try:
         r = sb.table("meetings").insert(row).execute()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.exception("meetings insert failed")
-        raise HTTPException(500, f"meetings insert failed: {e}")
+        raise HTTPException(500, f"meetings insert failed: {e}") from e
 
     rows = r.data or []
     if not rows:
@@ -107,7 +107,7 @@ def end_meeting(
 
 
 def _default_title() -> str:
-    return f"Meeting · {datetime.now(timezone.utc).strftime('%a %b %d %H:%M UTC')}"
+    return f"Meeting · {datetime.now(UTC).strftime('%a %b %d %H:%M UTC')}"
 
 
 def _to_response(row: dict[str, Any]) -> MeetingResponse:

@@ -79,7 +79,7 @@ async def add_memory(body: AddBody, sb: Client = Depends(get_supabase)) -> dict[
         )
     except Exception as e:
         log.exception("memories.add failed")
-        raise HTTPException(502, f"hyperspell add failed: {e}")
+        raise HTTPException(502, f"hyperspell add failed: {e}") from e
 
 
 # ─── POST /memories/upload ────────────────────────────────────────────────────
@@ -107,7 +107,7 @@ async def upload_memory(
         try:
             json.loads(metadata)
         except json.JSONDecodeError as e:
-            raise HTTPException(400, f"metadata must be a JSON string: {e}")
+            raise HTTPException(400, f"metadata must be a JSON string: {e}") from e
     try:
         return await hyperspell.memory_upload(
             hyperspell_user_id=user_id,
@@ -119,7 +119,7 @@ async def upload_memory(
         )
     except Exception as e:
         log.exception("memories.upload failed")
-        raise HTTPException(502, f"hyperspell upload failed: {e}")
+        raise HTTPException(502, f"hyperspell upload failed: {e}") from e
 
 
 # ─── GET /memories/status ─────────────────────────────────────────────────────
@@ -134,7 +134,7 @@ async def status(projectId: str, sb: Client = Depends(get_supabase)) -> dict[str
         return await hyperspell.memory_status(user_id)
     except Exception as e:
         log.warning("memories.status failed: %s", e)
-        raise HTTPException(502, f"hyperspell status failed: {e}")
+        raise HTTPException(502, f"hyperspell status failed: {e}") from e
 
 
 # ─── POST /memories/web-crawl ─────────────────────────────────────────────────
@@ -163,7 +163,7 @@ async def web_crawl(
         )
     except Exception as e:
         log.exception("web_crawler.index failed")
-        raise HTTPException(502, f"hyperspell crawl failed: {e}")
+        raise HTTPException(502, f"hyperspell crawl failed: {e}") from e
 
 
 # ─── POST /memories/session ───────────────────────────────────────────────────
@@ -209,7 +209,7 @@ async def add_session(
             metadata=body.metadata,
         )
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     except Exception as e:
         log.exception("sessions.add failed")
-        raise HTTPException(502, f"hyperspell session failed: {e}")
+        raise HTTPException(502, f"hyperspell session failed: {e}") from e

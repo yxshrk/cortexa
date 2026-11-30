@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from supabase import Client
@@ -32,7 +32,7 @@ MAX_PEOPLE = 12
 
 
 def _iso_n_days_ago(n: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=n)).isoformat()
+    return (datetime.now(UTC) - timedelta(days=n)).isoformat()
 
 
 def build_briefing(sb: Client, project_id: str) -> dict[str, Any]:

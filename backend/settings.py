@@ -32,13 +32,13 @@ class Settings(BaseSettings):
     # misconfigured deploy can't silently expose a known bearer.
     demo_token: str = Field(alias="DEMO_TOKEN")
 
-    # External APIs (some may be unset early; routes that need them will fail loudly)
+    # External APIs (routes that need an unset key fail loudly when called)
     openai_key: str | None = Field(
         default=None,
         validation_alias=AliasChoices("OPENAI_KEY", "OPENAI_API_KEY", "OPENAI_API"),
     )
-    anthropic_key: str | None = Field(default=None, alias="ANTHROPIC_KEY")
     hyperspell_key: str | None = Field(default=None, alias="HYPERSPELL_KEY")
+    # Reserved for real executors; services/executors.py is stubbed today.
     linear_token: str | None = Field(default=None, alias="LINEAR_TOKEN")
     linear_team_id: str | None = Field(default=None, alias="LINEAR_TEAM_ID")
     github_token: str | None = Field(default=None, alias="GITHUB_TOKEN")
