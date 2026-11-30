@@ -560,7 +560,7 @@ function BulletBlock({ title, items }: { title: string; items: BulletItem[] | nu
   );
 }
 
-// Synthesizer (Claude) returns string[] for these arrays per its tool schema,
+// The synthesizer returns string[] for these arrays per its tool schema,
 // but the demo seed (and any older runs) uses object shapes like
 // {decision, owner, made_at}, {blocker, severity, owner}, {summary}, {label}.
 // Pull whichever string field is present, fall back to a JSON-stringified body

@@ -129,7 +129,7 @@ export default function ProjectsPage() {
               Projects
             </h1>
             <p className="mt-0.5 text-[13px] tracking-[-0.078px] text-ink-500">
-              Voice + Hyperspell + Claude → execution.
+              Voice + Hyperspell + GPT-5 → reviewed engineering tasks.
             </p>
           </div>
 
