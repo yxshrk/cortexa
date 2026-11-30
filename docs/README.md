@@ -1,6 +1,6 @@
 # docs/
 
-Knowledge dumps for the team and other agents to verify and build on. **Not** the same as the canonical plans (`project_brain_*.md`) — these are research notes for specific external systems.
+Knowledge dumps for the team and other agents to verify and build on. **Not** the same as the original hackathon plans (`hackathon/`) — these are research notes for specific external systems.
 
 | File | Topic |
 |---|---|
@@ -21,6 +21,6 @@ Knowledge dumps for the team and other agents to verify and build on. **Not** th
 
 ## When NOT to use this folder
 
-- For our own architecture / contracts → those live in `project_brain_technical_execution_plan.md`.
-- For per-person tasks → `individual_plan/<name>_*.md`.
+- For the shipped architecture → the root [`README.md`](../README.md) and [`backend/README.md`](../backend/README.md).
+- For the day-of plans (PRD, technical runbook, per-person plans) → [`hackathon/`](./hackathon/).
 - For runnable migrations / fixtures → `supabase/`, `backend/fixtures/`.

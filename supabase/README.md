@@ -5,12 +5,19 @@ This directory contains the Project Brain Supabase schema.
 ## Files
 
 - `DATABASE.md`: plain-English schema guide and ERD.
-- `migration_to_v2.sql`: current team-authored v2 schema from `main`.
-- `migrations/`: incremental hosted-project migrations used after v2 was first applied.
+- `migration_to_v2.sql`: base schema (tables, enums, indexes, RLS, grants, `search_context`).
+- `migrations/`: incremental migrations, applied after the base schema in filename order:
+  - `20260509203000_finalize_v2_schema.sql`: one-active-run index, grants
+  - `20260510120000_add_generation_run_progress.sql`: `generation_runs.progress` (live trace)
+  - `20260510130000_add_ingest_run_kind.sql`: `run_kind` enum; active-run index includes `kind`
+  - `20260510140000_add_meetings_to_realtime.sql`: `meetings` in the Realtime publication
+  - `20261130120000_search_context_use_hnsw.sql`: `search_context` rewritten so HNSW indexes are used
+  - `20261130120100_append_generation_run_event.sql`: atomic progress-event append
+  - `20261130120200_project_context_ts_from_source.sql`: `ts` = document modified time (+ backfill, index)
 
 ## Deploy
 
-Use a Supabase project that the team can access, then paste `migration_to_v2.sql` into the Supabase SQL editor.
+In the Supabase SQL editor, run `migration_to_v2.sql`, then each file in `migrations/` in order. All migrations are idempotent (`create or replace`, `if not exists`).
 
 ## Required Environment
 

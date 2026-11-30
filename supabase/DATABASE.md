@@ -54,10 +54,10 @@ Hyperspell is now wired in. To avoid the question "which one is the source of tr
 | `meeting_notes` | Supabase | **Local pgvector first** for sub-100ms live search. Optionally push to Hyperspell via `sessions.add(history=...)` so global "ask anything" search includes meetings. |
 | `meeting_transcript_chunks` | Supabase | None — audit/debug trail. |
 | `project_context` | **Hyperspell** (mirrored locally) | Populated by `POST /ingest/hyperspell`: `memories.search` → `memories.get` → embed → UPSERT here. Hyperspell is upstream; this table is a cache. |
-| `knowledge_documents` | Supabase (Claude-generated) | None directly. Optionally call `memories.add(text=summary)` after generation so next week's synthesis can search prior knowledge docs. |
+| `knowledge_documents` | Supabase (LLM-generated) | None directly. Optionally call `memories.add(text=summary)` after generation so next week's synthesis can search prior knowledge docs. |
 | `generation_runs` | Supabase | None — internal orchestration state. |
-| `plan_items` | Supabase (Claude-generated) | None — our generated artifact. |
-| `generated_actions` | Supabase (Claude-generated) | None directly. `actions.send_message` (Slack/Gmail) is invoked at *execute* time but no Hyperspell row is read. |
+| `plan_items` | Supabase (LLM-generated) | None — our generated artifact. |
+| `generated_actions` | Supabase (LLM-generated) | None directly. `actions.send_message` (Slack/Gmail) is invoked at *execute* time but no Hyperspell row is read. |
 
 ### Why we mirror `project_context` instead of always hitting Hyperspell
 

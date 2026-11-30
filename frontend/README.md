@@ -1,72 +1,51 @@
 # frontend/
 
-Next.js (App Router) on Vercel. Two owners with strict file boundaries.
+Next.js 15 (App Router) app: the project views and the in-browser meeting voice agent.
 
-## Owners
+## Layout
 
-| Path | Owner |
+```
+app/
+  page.tsx                         project list
+  projects/[id]/page.tsx           project shell (tabs)
+  projects/[id]/_tabs/
+    CompanyKnowledgeTab.tsx        Connectors + Meeting Notes
+    ConnectorsTab.tsx              Hyperspell OAuth + ingest progress (Realtime)
+    _panels/MeetingNotesPanel.tsx  meetings, live notes, voice agent
+    KnowledgeDocTab.tsx            weekly knowledge doc + plan generation trace (Realtime)
+    ActionsTab.tsx                 drafted Linear / GitHub / Devin actions, Execute
+  connect/return/page.tsx          OAuth popup return page
+  api/voice/summarize/route.ts     server route: transcript turn → typed notes + embeddings (gpt-4.1)
+components/
+  VoiceAgent.tsx                   OpenAI Realtime session, tool calls to /context/query
+  MeetingContextBoard.tsx, LiveContextDiagram.tsx   live React Flow board of retrieved context
+  BriefingPanel.tsx                pre-meeting briefing
+lib/
+  supabase.ts                      browser Supabase client (publishable key) + backend URL/token
+  realtime.ts                      WebRTC handshake + session config (gpt-realtime, transcription, VAD)
+  meetingAudio.ts                  mixes meeting-tab audio and mic into one stream
+  voiceNoteSchema.ts               strict JSON schema for extracted notes
+  contextQuery.ts                  /context/query client
+```
+
+The browser reads tables directly with the Supabase publishable (anon) key and subscribes to Realtime for live progress, notes and action status. It can insert only into `meeting_notes` and `meeting_transcript_chunks` (enforced by RLS and grants). Everything else goes through the FastAPI backend.
+
+## Setup
+
+```bash
+pnpm install
+cp .env.local.example .env.local
+pnpm dev            # http://localhost:3000
+pnpm exec tsc --noEmit
+```
+
+| Variable | Used for |
 |---|---|
-| `app/projects/**` (page, layout, tabs) | **Jin** |
-| `components/{WeeklyDoc,MeetingsList,ProjectContextList,SynthesisCards,PlanItemCards,ActionCard,GenerationStatusPill}.tsx` | **Jin** |
-| `lib/supabase.ts`, `lib/database.types.ts`, `app/globals.css`, Tailwind config | **Jin** |
-| `components/{VoiceAgent,BriefingPanel,MeetingContextBoard,LiveContextDiagram}.tsx` | **Yudong** |
-| `lib/{realtime,meetingAudio,voiceNoteSchema}.ts` | **Yudong** |
-| `app/api/voice/summarize/route.ts` | **Yudong** |
+| `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Browser Supabase client (anon role) |
+| `NEXT_PUBLIC_FASTAPI_URL` | Backend base URL (default `http://localhost:8000`) |
+| `NEXT_PUBLIC_DEMO_TOKEN` | Bearer token for gated backend endpoints (demo-grade; visible in the bundle) |
+| `OPENAI_API_KEY` | Server-only, used by `/api/voice/summarize` |
 
-See [`../individual_plan/`](../individual_plan/) for each person's detailed plan.
+## Ownership
 
-## What lives here
-
-```
-frontend/
-  app/
-    projects/
-      page.tsx                  project list
-      [id]/
-        page.tsx                tab shell
-        _tabs/
-          InputsTab.tsx
-          KnowledgeDocTab.tsx
-          ActionsTab.tsx
-    api/
-      voice/
-        summarize/
-          route.ts              Yudong's summarizer Route Handler
-  components/
-    (Jin's panels + Yudong's voice components)
-  lib/
-    supabase.ts                 typed Supabase client (Jin)
-    database.types.ts           generated from schema (Jin)
-    realtime.ts                 WebRTC handshake helper (Yudong)
-    meetingAudio.ts             tab+mic mixer (Yudong)
-    voiceNoteSchema.ts          shared JSON schema (Yudong)
-```
-
-## Bootstrap (Jin does this tonight)
-
-```bash
-cd frontend
-pnpm create next-app . --ts --app --tailwind --eslint
-pnpm add @supabase/supabase-js openai @xyflow/react
-pnpm add -D @supabase/cli
-```
-
-`.env.local`:
-```
-NEXT_PUBLIC_SUPABASE_URL=...
-NEXT_PUBLIC_SUPABASE_ANON_KEY=...
-NEXT_PUBLIC_FASTAPI_URL=https://<yash-ngrok>.ngrok.app
-NEXT_PUBLIC_DEMO_TOKEN=...
-OPENAI_API_KEY=...   (server-only, used by /api/voice/summarize)
-```
-
-Generate types from Supabase:
-```bash
-npx supabase gen types typescript --project-id <ref> > lib/database.types.ts
-```
-
-Deploy to Vercel; bake the same env vars in Vercel project settings.
-
-## Source of truth
-
-[`../project_brain_technical_execution_plan.md`](../project_brain_technical_execution_plan.md) §3 (Jin + Yudong), §3.5 (file ownership), §5 (contracts), §6.5 (Jin's migration).
+The voice client (`VoiceAgent.tsx`, `lib/realtime.ts`, `lib/meetingAudio.ts`, `lib/voiceNoteSchema.ts`, `/api/voice/summarize`, the context board and `BriefingPanel`) was built by Yudong. The Connectors, Knowledge Doc and Actions views were built by Yash.
