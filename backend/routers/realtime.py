@@ -47,7 +47,7 @@ async def mint_token() -> RtTokenResponse:
             )
     except httpx.HTTPError as e:
         log.warning("OpenAI realtime token request failed: %s", e)
-        raise HTTPException(502, f"openai realtime unreachable: {e}")
+        raise HTTPException(502, f"openai realtime unreachable: {e}") from e
 
     if r.status_code >= 400:
         log.warning("OpenAI realtime token %s: %s", r.status_code, r.text[:300])

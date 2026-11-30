@@ -22,10 +22,12 @@ Source-name normalization (Hyperspell ↔ our DB enum):
 from __future__ import annotations
 
 import asyncio
+import json as _json
 import logging
-from dataclasses import dataclass
 import re
-from typing import Any, Iterable, Literal
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from settings import get_settings
 
@@ -150,7 +152,7 @@ def list_connections(hyperspell_user_id: str) -> dict[str, str]:
     try:
         client = get_client(hyperspell_user_id)
         resp = client.connections.list()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.warning("hyperspell.connections.list failed: %s", e)
         return {}
 
@@ -210,7 +212,7 @@ async def search(
                 doc.resource_id,
                 source=doc.source,
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             log.warning("memories.get failed for %s: %s", doc.resource_id, e)
             return None
         return _normalize(doc, mem)
@@ -267,7 +269,7 @@ async def list_and_fetch(
 
         try:
             page = await asyncio.to_thread(_do_list)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             log.warning("memories.list(%s) failed: %s", hs_source, e)
             break
 
@@ -293,7 +295,7 @@ async def list_and_fetch(
                     res.resource_id,
                     source=res.source,
                 )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 log.warning("memories.get failed for %s/%s: %s", res.source, res.resource_id, e)
                 return None
         return _normalize(res, mem)
@@ -635,7 +637,6 @@ async def web_crawl(
 
 
 # ─── sessions (agent traces / meeting transcripts) ────────────────────────────
-import json as _json
 
 
 async def session_add(

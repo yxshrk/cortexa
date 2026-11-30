@@ -124,10 +124,10 @@ async def search(body: SearchBody, sb: Client = Depends(get_supabase)) -> Search
                     score=h.score,
                 )
             )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         hyperspell_ok = False
         log.warning("hyperspell.search timed out after %ss", HYPERSPELL_TIMEOUT_S)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         hyperspell_ok = False
         log.warning("hyperspell.search failed: %s", e)
 
@@ -146,7 +146,7 @@ async def search(body: SearchBody, sb: Client = Depends(get_supabase)) -> Search
                         score=float(r["score"]) if r.get("score") is not None else None,
                     )
                 )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             local_ok = False
             log.warning("local search_context failed: %s", e)
 
