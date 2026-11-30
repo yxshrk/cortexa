@@ -1,12 +1,25 @@
 """POST /actions/{id}/execute — dispatch a generated_action to its executor.
 
-Stubbed Linear / GitHub / Devin executors return fake URLs (see services/executors.py).
-The router writes ``status='executing'`` before dispatch, then ``executed``+``external_url``
-on success or ``failed`` on error. Idempotent only insofar as: re-executing a row that's
-already executed returns the existing external_url instead of re-running.
+Every drafted action is inserted with ``status='draft'``; nothing reaches an
+external system until a human calls this endpoint.
+
+Exactly-once dispatch is enforced by the database, not by a read-then-check:
+the row is *claimed* with a single conditional UPDATE
+
+    UPDATE generated_actions SET status='executing'
+     WHERE id = :id AND status IN ('draft','failed')
+    RETURNING *
+
+and only the request that gets the row back runs the executor. A concurrent
+second click gets nothing back and receives either the stored URL (if the
+first already finished) or 409. ``failed`` rows can be retried.
+
+The Linear / GitHub / Devin executors are stubs that log the payload and
+return a placeholder URL (see services/executors.py).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -20,24 +33,49 @@ from services import executors
 router = APIRouter(prefix="/actions", tags=["actions"])
 log = logging.getLogger(__name__)
 
+CLAIMABLE_STATUSES = ("draft", "failed")
+
 
 class ExecuteResponse(BaseModel):
     externalUrl: str
     status: str
 
 
-def _get_action(sb: Client, action_id: str) -> dict[str, Any]:
-    r = (
+def _get_action(sb: Client, action_id: str) -> dict[str, Any] | None:
+    rows = (
         sb.table("generated_actions")
         .select("*")
         .eq("id", action_id)
         .limit(1)
         .execute()
+        .data
+        or []
     )
-    rows = r.data or []
-    if not rows:
-        raise HTTPException(404, f"action {action_id} not found")
-    return rows[0]
+    return rows[0] if rows else None
+
+
+def _claim(sb: Client, action_id: str) -> bool:
+    """Atomically move a draft/failed action to 'executing'. True if we won."""
+    claimed = (
+        sb.table("generated_actions")
+        .update({"status": "executing"})
+        .eq("id", action_id)
+        .in_("status", list(CLAIMABLE_STATUSES))
+        .execute()
+        .data
+        or []
+    )
+    return bool(claimed)
+
+
+def _set_status(sb: Client, action_id: str, fields: dict[str, Any]) -> None:
+    sb.table("generated_actions").update(fields).eq("id", action_id).execute()
+
+
+def _already_executed(action: dict[str, Any]) -> ExecuteResponse | None:
+    if action.get("status") == "executed" and action.get("external_url"):
+        return ExecuteResponse(externalUrl=action["external_url"], status="executed")
+    return None
 
 
 @router.post(
@@ -48,33 +86,33 @@ def _get_action(sb: Client, action_id: str) -> dict[str, Any]:
 async def execute_action(
     action_id: str, sb: Client = Depends(get_supabase)
 ) -> ExecuteResponse:
-    action = _get_action(sb, action_id)
-    action_type = action.get("action_type")
-    payload = action.get("payload") or {}
+    action = await asyncio.to_thread(_get_action, sb, action_id)
+    if action is None:
+        raise HTTPException(404, f"action {action_id} not found")
+    if done := _already_executed(action):
+        return done
 
-    # Idempotent short-circuit: already executed → return the URL we wrote.
-    if action.get("status") == "executed" and action.get("external_url"):
-        return ExecuteResponse(externalUrl=action["external_url"], status="executed")
-
-    handler = executors.DISPATCH.get(action_type)
+    handler = executors.DISPATCH.get(action.get("action_type"))
     if handler is None:
-        raise HTTPException(400, f"unknown action_type: {action_type!r}")
+        raise HTTPException(400, f"unknown action_type: {action.get('action_type')!r}")
 
-    sb.table("generated_actions").update({"status": "executing"}).eq(
-        "id", action_id
-    ).execute()
+    if not await asyncio.to_thread(_claim, sb, action_id):
+        # Lost the race (or the row isn't in a claimable state). Re-read so a
+        # late duplicate click still gets the URL the winner stored.
+        current = await asyncio.to_thread(_get_action, sb, action_id)
+        if current and (done := _already_executed(current)):
+            return done
+        status = (current or {}).get("status")
+        raise HTTPException(409, f"action {action_id} is {status!r}; not executable")
 
     try:
-        url = await handler(payload)
+        url = await handler(action.get("payload") or {})
     except Exception as e:
         log.exception("action %s execution failed", action_id)
-        sb.table("generated_actions").update({"status": "failed"}).eq(
-            "id", action_id
-        ).execute()
-        raise HTTPException(500, f"executor failed: {e}")
+        await asyncio.to_thread(_set_status, sb, action_id, {"status": "failed"})
+        raise HTTPException(502, f"executor failed: {e}") from e
 
-    sb.table("generated_actions").update(
-        {"status": "executed", "external_url": url}
-    ).eq("id", action_id).execute()
-
+    await asyncio.to_thread(
+        _set_status, sb, action_id, {"status": "executed", "external_url": url}
+    )
     return ExecuteResponse(externalUrl=url, status="executed")

@@ -3,10 +3,16 @@
   GET  /context/briefing?projectId=X
   POST /context/query    { projectId, query, k? }
 
-Both are PUBLIC (no demo token) because Yudong's <VoiceAgent /> runs in the
-browser and can't safely hold a server secret. They are read-only modulo the
-meeting_note embedding backfill, which is a service-role compatibility hack
-that doesn't change the agent contract.
+Both are PUBLIC (no demo token) because the <VoiceAgent /> runs in the
+browser mid-meeting and can't safely hold a server secret. They are read-only
+apart from the meeting_note embedding backfill, a service-role repair step that
+doesn't change the response contract.
+
+Latency budget for /context/query (it runs while people are talking):
+  * local pgvector search (search_context RPC) always answers;
+  * Hyperspell live search runs concurrently and gets HYPERSPELL_TIMEOUT_S;
+    if it's late or errors we answer with local results only;
+  * results are cached for QUERY_CACHE_TTL_S because meetings circle a topic.
 
 Frozen response shapes
 ----------------------
@@ -30,7 +36,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -49,13 +55,33 @@ from services import (
 router = APIRouter(prefix="/context", tags=["context"])
 log = logging.getLogger(__name__)
 
-# Latency budget: pgvector first, then Hyperspell with a tight timeout.
 HYPERSPELL_TIMEOUT_S = 0.5
 QUERY_CACHE_TTL_S = 60.0
 BRIEFING_CACHE_TTL_S = 60 * 60 * 6  # 6h — briefing is intentionally cheap
+CACHE_MAX_ENTRIES = 512  # per cache, per process
 DEFAULT_K = 6
 MAX_K = 24
 BACKFILL_LIMIT_PER_QUERY = 25
+
+
+def _cache_get(cache: dict, key: Any, ttl_s: float, now: float) -> Any | None:
+    hit = cache.get(key)
+    if hit and now - hit[0] < ttl_s:
+        return hit[1]
+    return None
+
+
+def _cache_put(cache: dict, key: Any, value: Any, ttl_s: float, now: float) -> None:
+    """Insert, then keep the cache bounded: drop expired entries first, then
+    the oldest (dicts preserve insertion order)."""
+    cache.pop(key, None)
+    cache[key] = (now, value)
+    if len(cache) <= CACHE_MAX_ENTRIES:
+        return
+    for k in [k for k, (ts, _) in cache.items() if now - ts >= ttl_s]:
+        del cache[k]
+    while len(cache) > CACHE_MAX_ENTRIES:
+        del cache[next(iter(cache))]
 
 
 # ─── /context/query ───────────────────────────────────────────────────────────
@@ -84,93 +110,105 @@ _query_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
 async def context_query(
     body: QueryBody, sb: Client = Depends(get_supabase)
 ) -> list[ContextItem]:
-    project = supabase_writer.get_project(sb, body.projectId)
+    project = await asyncio.to_thread(supabase_writer.get_project, sb, body.projectId)
     if not project:
         raise HTTPException(404, f"project {body.projectId} not found")
 
     cache_key = (body.projectId, body.query.strip().lower())
     now = time.time()
-    cached = _query_cache.get(cache_key)
-    if cached and now - cached[0] < QUERY_CACHE_TTL_S:
-        return [ContextItem(**row) for row in cached[1]]
+    cached = _cache_get(_query_cache, cache_key, QUERY_CACHE_TTL_S, now)
+    if cached is not None:
+        return [ContextItem(**row) for row in cached]
 
-    # Best-effort embedding repair so meeting_notes that arrived without
-    # embeddings show up in the pgvector RPC. Bounded by limit; failures are
-    # swallowed inside the helper.
+    local_rows, hs_rows = await asyncio.gather(
+        _search_local(sb, body.projectId, body.query, body.k),
+        _search_hyperspell(project.get("hyperspell_user_id"), body.query, body.k),
+    )
+
+    enriched_local = await asyncio.to_thread(_enrich_meeting_rows, sb, local_rows)
+    reranked = _hybrid_rerank(enriched_local + hs_rows, body.query)
+    public_rows = [_public_context_row(row) for row in _dedupe_and_sort(reranked, body.k)]
+    _cache_put(_query_cache, cache_key, public_rows, QUERY_CACHE_TTL_S, now)
+    return [ContextItem(**row) for row in public_rows]
+
+
+async def _search_local(
+    sb: Client, project_id: str, query: str, k: int
+) -> list[dict[str, Any]]:
+    """pgvector search over meeting_notes + project_context. Never raises."""
     try:
-        await meeting_note_embeddings.backfill_missing_meeting_note_embeddings(
-            sb, body.projectId, limit=BACKFILL_LIMIT_PER_QUERY
+        # Repair notes that arrived without embeddings so they're searchable,
+        # while the query itself is being embedded.
+        q_vec, _ = await asyncio.gather(
+            embeddings.embed_one(query),
+            meeting_note_embeddings.backfill_missing_meeting_note_embeddings(
+                sb, project_id, limit=BACKFILL_LIMIT_PER_QUERY
+            ),
         )
-    except Exception as e:  # noqa: BLE001
-        log.warning("/context/query: backfill failed: %s", e)
-
-    # Stage 1: local pgvector via the search_context RPC.
-    local_rows: list[dict[str, Any]] = []
-    try:
-        q_vec = await embeddings.embed_one(body.query)
-        local_rows = await asyncio.to_thread(_local_search, sb, body.projectId, q_vec, body.k)
+        rows = await asyncio.to_thread(_local_search, sb, project_id, q_vec, k)
     except Exception as e:  # noqa: BLE001
         log.warning("/context/query: local search failed: %s", e)
+        return []
+    return [
+        {
+            "origin": "local",
+            "source": _normalize_source(str(row.get("source") or "")),
+            "id": str(row.get("id") or ""),
+            "title": row.get("title"),
+            "snippet": row.get("snippet"),
+            "ref_url": row.get("ref_url"),
+            "ts": _iso(row.get("ts")),
+            "score": _normalize_score(row.get("score")),
+            "_raw_score": _normalize_score(row.get("score")),
+        }
+        for row in rows
+    ]
 
-    # Stage 2: best-effort Hyperspell live with tight timeout.
-    hs_rows: list[dict[str, Any]] = []
-    user_id = project.get("hyperspell_user_id")
-    if user_id:
-        try:
-            hs_res = await asyncio.wait_for(
-                hyperspell.search_with_answer(
-                    hyperspell_user_id=user_id,
-                    query=body.query,
-                    hs_sources=None,
-                    answer=False,
-                    max_results=max(1, body.k // 2),
-                ),
-                timeout=HYPERSPELL_TIMEOUT_S,
-            )
-            for h in hs_res.hits:
-                ref_url = h.ref_url
-                raw_score = _normalize_score(h.score)
-                hs_rows.append(
-                    {
-                        "origin": "hyperspell",
-                        "source": _normalize_source(h.source or ""),
-                        "id": h.resource_id or "",
-                        "title": h.title,
-                        "snippet": h.title,
-                        "ref_url": ref_url,
-                        "ts": None,
-                        "score": raw_score,
-                        "_raw_score": raw_score,
-                    }
-                )
-        except asyncio.TimeoutError:
-            log.info("/context/query: hyperspell timeout (%.2fs)", HYPERSPELL_TIMEOUT_S)
-        except Exception as e:  # noqa: BLE001
-            log.warning("/context/query: hyperspell failed: %s", e)
 
-    # Normalize local rows into the same shape.
-    normalized_local: list[dict[str, Any]] = []
-    for row in local_rows:
-        normalized_local.append(
+async def _search_hyperspell(
+    hyperspell_user_id: str | None, query: str, k: int
+) -> list[dict[str, Any]]:
+    """Best-effort live Hyperspell search with a hard timeout. Never raises.
+
+    The SDK is synchronous and runs in a worker thread; wait_for stops waiting
+    after the timeout but can't cancel the thread itself.
+    """
+    if not hyperspell_user_id:
+        return []
+    try:
+        res = await asyncio.wait_for(
+            hyperspell.search_with_answer(
+                hyperspell_user_id=hyperspell_user_id,
+                query=query,
+                hs_sources=None,
+                answer=False,
+                max_results=max(1, k // 2),
+            ),
+            timeout=HYPERSPELL_TIMEOUT_S,
+        )
+    except TimeoutError:
+        log.info("/context/query: hyperspell timeout (%.2fs)", HYPERSPELL_TIMEOUT_S)
+        return []
+    except Exception as e:  # noqa: BLE001
+        log.warning("/context/query: hyperspell failed: %s", e)
+        return []
+    rows = []
+    for h in res.hits:
+        score = _normalize_score(h.score)
+        rows.append(
             {
-                "origin": "local",
-                "source": _normalize_source(str(row.get("source") or "")),
-                "id": str(row.get("id") or ""),
-                "title": row.get("title"),
-                "snippet": row.get("snippet"),
-                "ref_url": row.get("ref_url"),
-                "ts": _iso(row.get("ts")),
-                "score": _normalize_score(row.get("score")),
-                "_raw_score": _normalize_score(row.get("score")),
+                "origin": "hyperspell",
+                "source": _normalize_source(h.source or ""),
+                "id": h.resource_id or "",
+                "title": h.title,
+                "snippet": h.title,
+                "ref_url": h.ref_url,
+                "ts": None,
+                "score": score,
+                "_raw_score": score,
             }
         )
-
-    enriched_local = await asyncio.to_thread(_enrich_meeting_rows, sb, normalized_local)
-    reranked = _hybrid_rerank(enriched_local + hs_rows, body.query)
-    merged = _dedupe_and_sort(reranked, body.k)
-    public_rows = [_public_context_row(row) for row in merged]
-    _query_cache[cache_key] = (now, public_rows)
-    return [ContextItem(**row) for row in public_rows]
+    return rows
 
 
 def _local_search(
@@ -328,8 +366,8 @@ def _recency_signal(ts: Any) -> float:
     except ValueError:
         return 0.0
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    age_h = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0)
+        dt = dt.replace(tzinfo=UTC)
+    age_h = max(0.0, (datetime.now(UTC) - dt).total_seconds() / 3600.0)
     if age_h <= 24:
         return 1.0
     if age_h <= 72:
@@ -356,19 +394,16 @@ _briefing_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 async def context_briefing(
     projectId: str, sb: Client = Depends(get_supabase)
 ) -> dict[str, Any]:
-    project = supabase_writer.get_project(sb, projectId)
+    project = await asyncio.to_thread(supabase_writer.get_project, sb, projectId)
     if not project:
         raise HTTPException(404, f"project {projectId} not found")
 
-    from datetime import datetime, timezone
-
-    day_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    cache_key = (projectId, day_key)
+    cache_key = (projectId, datetime.now(UTC).strftime("%Y-%m-%d"))
     now = time.time()
-    cached = _briefing_cache.get(cache_key)
-    if cached and now - cached[0] < BRIEFING_CACHE_TTL_S:
-        return cached[1]
+    cached = _cache_get(_briefing_cache, cache_key, BRIEFING_CACHE_TTL_S, now)
+    if cached is not None:
+        return cached
 
     briefing = await asyncio.to_thread(briefing_builder.build_briefing, sb, projectId)
-    _briefing_cache[cache_key] = (now, briefing)
+    _cache_put(_briefing_cache, cache_key, briefing, BRIEFING_CACHE_TTL_S, now)
     return briefing

@@ -1,20 +1,29 @@
-"""Claude #1: synthesize a week's notes + project_context into a knowledge_document.
+"""Stage 1 of /plan/generate: synthesize a week's meeting notes + project_context
+into a knowledge_document.
 
-Output shape matches the ``knowledge_documents`` table columns we fill in
-``/plan/generate``: summary, themes[], decisions[], blockers[], open_questions[],
-plus the source_*_ids arrays so we can show provenance later.
+Output matches the ``knowledge_documents`` columns: summary, themes[],
+decisions[], blockers[], open_questions[]. Alongside it we return the ids of
+the rows that were actually shown to the model (at most ``MAX_INPUT_ROWS`` of
+each), which become the document's ``source_*_ids`` provenance arrays.
+
+LLM failures propagate: an empty synthesis would otherwise produce an empty
+plan that looks like a successful run.
 """
 from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from services import llm
 
 log = logging.getLogger(__name__)
 
-SYSTEM = """You are a senior PM synthesizing a project's last 7 days of meeting notes and external context (Slack, Drive, Notion, Gmail) into a structured weekly knowledge document.
+# Cap on rows of each kind put in the prompt, to keep it small and fast.
+MAX_INPUT_ROWS = 80
+
+SYSTEM = """You are a senior PM synthesizing a project's last 7 days of meeting notes and external context (Slack, Drive, Notion) into a structured weekly knowledge document.
 
 Be concrete: name the actual feature, bug, or decision. Avoid generic phrasing like "the team discussed X". Keep arrays short (≤ 8 entries each); only include items clearly grounded in the input. If you have nothing for a field, return an empty list."""
 
@@ -60,7 +69,7 @@ def _truncate(text: str, n: int = 1200) -> str:
 def _format_inputs(notes: list[dict[str, Any]], context: list[dict[str, Any]]) -> str:
     note_lines = [
         f"- [{n.get('type', 'fyi')}] {_truncate(str(n.get('text', '')), 600)}"
-        for n in notes[:80]
+        for n in notes
     ]
     ctx_lines = [
         (
@@ -68,7 +77,7 @@ def _format_inputs(notes: list[dict[str, Any]], context: list[dict[str, Any]]) -
             f"{_truncate(str(c.get('title') or c.get('snippet') or ''), 400)}"
             + (f" ({c.get('author')})" if c.get('author') else "")
         )
-        for c in context[:80]
+        for c in context
     ]
     parts = []
     if note_lines:
@@ -80,38 +89,45 @@ def _format_inputs(notes: list[dict[str, Any]], context: list[dict[str, Any]]) -
     return "\n\n".join(parts)
 
 
+@dataclass(frozen=True)
+class Synthesis:
+    document: dict[str, Any]
+    note_ids: list[str]  # meeting_notes rows the model actually saw
+    context_ids: list[str]  # project_context rows the model actually saw
+
+
 async def synthesize(
     *,
     notes: list[dict[str, Any]],
     context: list[dict[str, Any]],
     emit: llm.EmitFn | None = None,
-) -> dict[str, Any]:
-    """Return a partial ``knowledge_documents`` row.
+) -> Synthesis:
+    """Synthesize the newest ``MAX_INPUT_ROWS`` notes and documents.
 
-    Caller fills in project_id, week_start, week_end, source_*_ids, status.
+    Raises if the LLM call fails or returns unusable output.
     """
-    user_msg = _format_inputs(notes, context)
-    try:
-        out = await llm.call_with_tool(
-            system=SYSTEM,
-            user=user_msg,
-            tool_name=TOOL_NAME,
-            tool_description="Emit a structured weekly knowledge document.",
-            tool_schema=TOOL_SCHEMA,
-            emit=emit,
-            emit_phase="synthesize",
-        )
-    except Exception as e:
-        log.warning("synthesizer LLM call failed, using empty doc: %s", e)
-        return _empty()
-
-    return {
-        "summary": str(out.get("summary") or ""),
-        "themes": _as_jsonable_list(out.get("themes")),
-        "decisions": _as_jsonable_list(out.get("decisions")),
-        "blockers": _as_jsonable_list(out.get("blockers")),
-        "open_questions": _as_jsonable_list(out.get("open_questions")),
-    }
+    shown_notes = notes[:MAX_INPUT_ROWS]
+    shown_context = context[:MAX_INPUT_ROWS]
+    out = await llm.call_with_tool(
+        system=SYSTEM,
+        user=_format_inputs(shown_notes, shown_context),
+        tool_name=TOOL_NAME,
+        tool_description="Emit a structured weekly knowledge document.",
+        tool_schema=TOOL_SCHEMA,
+        emit=emit,
+        emit_phase="synthesize",
+    )
+    return Synthesis(
+        document={
+            "summary": str(out.get("summary") or ""),
+            "themes": _as_jsonable_list(out.get("themes")),
+            "decisions": _as_jsonable_list(out.get("decisions")),
+            "blockers": _as_jsonable_list(out.get("blockers")),
+            "open_questions": _as_jsonable_list(out.get("open_questions")),
+        },
+        note_ids=[str(n["id"]) for n in shown_notes if n.get("id")],
+        context_ids=[str(c["id"]) for c in shown_context if c.get("id")],
+    )
 
 
 def _as_jsonable_list(value: Any) -> list[Any]:
@@ -119,7 +135,7 @@ def _as_jsonable_list(value: Any) -> list[Any]:
         return []
     if isinstance(value, list):
         return value
-    # Defensive: if Claude returned a JSON-encoded string, parse it.
+    # Defensive: the model occasionally returns a JSON-encoded string.
     if isinstance(value, str):
         try:
             parsed = json.loads(value)
@@ -129,12 +145,3 @@ def _as_jsonable_list(value: Any) -> list[Any]:
             pass
     return [value]
 
-
-def _empty() -> dict[str, Any]:
-    return {
-        "summary": "",
-        "themes": [],
-        "decisions": [],
-        "blockers": [],
-        "open_questions": [],
-    }

@@ -4,20 +4,44 @@ Run:    cd backend && uvicorn main:app --reload --port 8000
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from dependencies import get_supabase
 from routers import actions, connect, context, ingest, meetings, memories, plan, realtime, search
+from services import runs
 from settings import get_settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("cortexa")
 
-app = FastAPI(title="Project Brain — backend", version="0.1.0")
-
 settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    log.info("Cortexa backend starting (env=%s, port=%s)", settings.env, settings.port)
+    log.info(
+        "Configured: openai=%s hyperspell=%s",
+        bool(settings.openai_key),
+        bool(settings.hyperspell_key),
+    )
+    # Background jobs run in-process, so a previous crash/restart may have left
+    # runs stuck in 'running'. Clear the stale ones so they don't 409 retries.
+    try:
+        await asyncio.to_thread(runs.reap_stale_runs, get_supabase())
+    except Exception as e:  # noqa: BLE001 — never block startup on housekeeping
+        log.warning("startup reap of stale generation_runs failed: %s", e)
+    yield
+
+
+app = FastAPI(title="Cortexa API", version="0.2.0", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
@@ -26,26 +50,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(actions.router)
-app.include_router(connect.router)
-app.include_router(context.router)
-app.include_router(ingest.router)
-app.include_router(meetings.router)
-app.include_router(memories.router)
-app.include_router(plan.router)
-app.include_router(realtime.router)
-app.include_router(search.router)
+for module in (actions, connect, context, ingest, meetings, memories, plan, realtime, search):
+    app.include_router(module.router)
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "env": settings.env}
-
-
-@app.on_event("startup")
-async def _startup() -> None:
-    log.info("Cortexa backend starting (env=%s, port=%s)", settings.env, settings.port)
-    log.info("Configured: openai=%s anthropic=%s hyperspell=%s",
-             bool(settings.openai_key),
-             bool(settings.anthropic_key),
-             bool(settings.hyperspell_key))
