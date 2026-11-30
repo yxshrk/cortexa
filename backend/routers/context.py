@@ -62,6 +62,8 @@ CACHE_MAX_ENTRIES = 512  # per cache, per process
 DEFAULT_K = 6
 MAX_K = 24
 BACKFILL_LIMIT_PER_QUERY = 25
+# The embedding repair is opportunistic; never let it hold the live answer.
+BACKFILL_BUDGET_S = 2.0
 
 
 def _cache_get(cache: dict, key: Any, ttl_s: float, now: float) -> Any | None:
@@ -141,9 +143,7 @@ async def _search_local(
         # while the query itself is being embedded.
         q_vec, _ = await asyncio.gather(
             embeddings.embed_one(query),
-            meeting_note_embeddings.backfill_missing_meeting_note_embeddings(
-                sb, project_id, limit=BACKFILL_LIMIT_PER_QUERY
-            ),
+            _bounded_backfill(sb, project_id),
         )
         rows = await asyncio.to_thread(_local_search, sb, project_id, q_vec, k)
     except Exception as e:  # noqa: BLE001
@@ -163,6 +163,18 @@ async def _search_local(
         }
         for row in rows
     ]
+
+
+async def _bounded_backfill(sb: Client, project_id: str) -> None:
+    try:
+        await asyncio.wait_for(
+            meeting_note_embeddings.backfill_missing_meeting_note_embeddings(
+                sb, project_id, limit=BACKFILL_LIMIT_PER_QUERY
+            ),
+            timeout=BACKFILL_BUDGET_S,
+        )
+    except TimeoutError:
+        log.info("/context/query: embedding backfill exceeded %.1fs; skipped", BACKFILL_BUDGET_S)
 
 
 async def _search_hyperspell(

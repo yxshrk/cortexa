@@ -51,14 +51,14 @@ flowchart LR
 | **A latency budget on the live call.** Local pgvector search always answers. Hyperspell's live search runs concurrently with a 0.5 s cap; if it's late, the answer goes out without it. | [`routers/context.py`](backend/routers/context.py) |
 | **Hybrid ranking.** Cosine similarity blended with lexical overlap (catches ticket keys and service names that embeddings blur), recency and note type. The public `score` stays raw similarity, so the ranking can change without breaking the voice client's contract. | `_hybrid_rerank` in [`routers/context.py`](backend/routers/context.py) |
 | **Structured output: forced function call, then validated.** Each LLM stage pins `tool_choice` to one function, then checks meaning in code (category whitelist mirrors the Postgres enum, confidence clamped). A schema constrains shape, not meaning. | [`services/llm.py`](backend/services/llm.py), [`services/categorizer.py`](backend/services/categorizer.py) |
-| **Human in the loop by schema.** `draft → executing → executed/failed` is a Postgres enum, and execution is claimed with one conditional `UPDATE`, so a draft is dispatched exactly once. | [`routers/actions.py`](backend/routers/actions.py) |
+| **Human in the loop by schema.** `draft → executing → executed/failed` is a Postgres enum. Execution is claimed with one conditional `UPDATE`, so concurrent clicks dispatch a draft once. | [`routers/actions.py`](backend/routers/actions.py) |
 
 ## Stack
 
 | Layer | Tech |
 |---|---|
 | Backend | Python 3.11+, FastAPI, Pydantic, supabase-py, OpenAI SDK, Hyperspell SDK |
-| Database | Supabase Postgres, pgvector (HNSW, cosine), Row Level Security, Realtime |
+| Database | Supabase Postgres, pgvector 0.8+ (HNSW, cosine, iterative scans), Row Level Security, Realtime |
 | LLMs | `gpt-5` (reasoning effort low) with `gpt-4.1` fallback; `text-embedding-3-small` (1536-d); `gpt-realtime` over WebRTC with `gpt-4o-mini-transcribe` for voice; `gpt-4.1` for per-turn note extraction |
 | Frontend | Next.js 15 (App Router), React 19, Tailwind, React Flow |
 | Connectors | Hyperspell (hosted OAuth + list/get/search over Slack, Drive, Notion) |
@@ -121,8 +121,8 @@ This started as a one-day hackathon build, and some edges are deliberately simpl
 After the event (Nov 2026) the backend was hardened:
 
 - `search_context` rewritten so the declared **HNSW indexes are actually used**. The original UNION-then-sort shape forced an exact scan.
-- **Exactly-once action execution** via an atomic claim, replacing a check-then-act guard that let two simultaneous clicks both execute.
-- **Crash recovery for jobs**: stale `running` rows are reaped so a crash no longer blocks re-runs for that week.
+- **Atomic action execution**: a conditional-UPDATE claim replaces a check-then-act guard that let two simultaneous clicks both execute. Claims abandoned by a crash are released.
+- **Crash recovery for jobs**: pipelines run under a wall-clock cap, and stale `running` rows are reaped, so a crash no longer blocks re-runs for that week.
 - A failed LLM stage now ends the run as `error` instead of `ready` with an empty plan, and a failed re-run no longer wipes the previous plan.
 - `/context/query` runs local and Hyperspell search **concurrently**. Synchronous DB calls no longer block the event loop. OpenAI calls have explicit timeouts, and bulk embeddings are batched.
 - Documents are dated by their own modified time rather than ingest time, so "this week" means this week.

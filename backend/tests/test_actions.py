@@ -1,6 +1,8 @@
 """POST /actions/{id}/execute: human-approved, exactly-once dispatch."""
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -74,6 +76,19 @@ def test_concurrent_click_loses_the_claim(client, sb, calls):
     _action(sb, "executing")
     r = client.post("/actions/a1/execute", headers=AUTH)
     assert r.status_code == 409
+    assert calls == []
+
+
+def test_claim_abandoned_by_a_crash_is_released_and_retried(client, sb, calls):
+    stale = (datetime.now(UTC) - actions.STALE_CLAIM_AFTER - timedelta(minutes=1)).isoformat()
+    _action(sb, "executing", claimed_at=stale)
+    r = client.post("/actions/a1/execute", headers=AUTH)
+    assert r.status_code == 200 and len(calls) == 1
+
+
+def test_recent_claim_is_not_stolen(client, sb, calls):
+    _action(sb, "executing", claimed_at=datetime.now(UTC).isoformat())
+    assert client.post("/actions/a1/execute", headers=AUTH).status_code == 409
     assert calls == []
 
 

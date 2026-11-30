@@ -45,7 +45,7 @@ tests/                      pytest suite (no database or network needed)
 | `POST /rt/token` | open | Ephemeral Realtime secret; the real OpenAI key never reaches the browser. |
 | `POST /ingest/hyperspell` | token | Returns `runId` immediately; progress streams over Realtime. 409 if one is already running. |
 | `POST /plan/generate` | token | Same job pattern. One active run per project per ISO week. |
-| `POST /actions/{id}/execute` | token | Atomically claims a `draft`/`failed` action, then dispatches. Concurrent duplicate → 409 or the stored URL. |
+| `POST /actions/{id}/execute` | token | Atomically claims a `draft`/`failed` action, then dispatches. Concurrent duplicate → 409 or the stored URL. A claim abandoned by a crash is released after 10 minutes. |
 | `/connect/*`, `/meetings/*` | token for writes | Hyperspell OAuth and meeting lifecycle. |
 
 Full request/response schemas are at `/docs` (OpenAPI) when the server is running.
@@ -57,7 +57,7 @@ Full request/response schemas are at `/docs` (OpenAPI) when the server is runnin
 Background jobs use FastAPI `BackgroundTasks`, so they run in the web process. Two guards keep that safe:
 
 - the partial unique index `generation_runs_one_active_uniq` admits one active run per (project, window, kind);
-- `services/runs.reap_stale_runs` flips runs still `running` after 30 minutes to `error`, at startup and before each new run, so a crash can't hold that index slot forever.
+- every pipeline runs under a 20-minute wall-clock cap, and `services/runs.reap_stale_runs` flips runs still active after 30 minutes to `error` (at startup and before each new run). Because the reap threshold exceeds the cap, a reaped run is always dead rather than slow, and a crash can't hold the index slot forever. Terminal status writes only apply to rows that are still active, so a late writer can't resurrect a reaped run.
 
 ## Setup
 
@@ -75,7 +75,7 @@ Apply the database migrations first (see the [root README](../README.md#running-
 ## Tests
 
 ```bash
-pytest          # 39 tests, ~1 s
+pytest          # 45 tests, ~1.5 s
 ruff check .
 ```
 

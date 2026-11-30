@@ -11,9 +11,15 @@ Postgres 23505, which the routers turn into a 409.
 
 Jobs run in-process (FastAPI ``BackgroundTasks``), so a restart or crash while
 a job is running leaves its row stuck in 'running'. Because of the index above,
-that orphan would block every retry for the window. ``reap_stale_runs`` closes
-that hole by flipping runs that have been active for longer than any real run
-takes to 'error', which also releases the index slot.
+that orphan would block every retry for the window. Two rules close that hole:
+
+  * every pipeline runs under a hard wall-clock cap, ``MAX_RUN_DURATION``;
+  * ``reap_stale_runs`` flips runs active for longer than ``STALE_RUN_AFTER``
+    (strictly greater than the cap) to 'error', releasing the index slot.
+
+So a reaped run is guaranteed to be dead, never merely slow. As a second
+guard, terminal status writes only transition rows that are still 'running',
+so a late writer can't resurrect a reaped run.
 """
 from __future__ import annotations
 
@@ -26,10 +32,12 @@ log = logging.getLogger(__name__)
 
 ACTIVE_STATUSES = ("queued", "running")
 
-# Longest a healthy run could plausibly take. A plan run is at most ten LLM
-# calls; an ingest is three capped Hyperspell pulls plus one embedding call.
-# Both finish in a few minutes, so anything past this is an orphan.
+# Hard cap enforced on every pipeline (asyncio.wait_for in the routers). Typical
+# runs take 1-3 minutes; this only bounds pathological retry/timeouts chains.
+MAX_RUN_DURATION = timedelta(minutes=20)
+# Anything still active after this is an orphan from a crash or restart.
 STALE_RUN_AFTER = timedelta(minutes=30)
+assert STALE_RUN_AFTER > MAX_RUN_DURATION
 
 
 def now_iso() -> str:
@@ -45,15 +53,15 @@ def is_unique_violation(err: Exception) -> bool:
 def finish_run(sb: Client, run_id: str) -> None:
     sb.table("generation_runs").update(
         {"status": "ready", "finished_at": now_iso()}
-    ).eq("id", run_id).execute()
+    ).eq("id", run_id).in_("status", list(ACTIVE_STATUSES)).execute()
 
 
 def mark_run_error(sb: Client, run_id: str, msg: str) -> None:
-    """Best-effort: flip a run to 'error'. Never raises."""
+    """Best-effort: flip an active run to 'error'. Never raises."""
     try:
         sb.table("generation_runs").update(
             {"status": "error", "error": msg[:1000], "finished_at": now_iso()}
-        ).eq("id", run_id).execute()
+        ).eq("id", run_id).in_("status", list(ACTIVE_STATUSES)).execute()
     except Exception as e:  # noqa: BLE001
         log.warning("failed to mark generation_runs %s as error: %s", run_id, e)
 

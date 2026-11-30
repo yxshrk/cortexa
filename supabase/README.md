@@ -14,6 +14,9 @@ This directory contains the Project Brain Supabase schema.
   - `20261130120000_search_context_use_hnsw.sql`: `search_context` rewritten so HNSW indexes are used
   - `20261130120100_append_generation_run_event.sql`: atomic progress-event append
   - `20261130120200_project_context_ts_from_source.sql`: `ts` = document modified time (+ backfill, index)
+  - `20261130120300_generated_actions_claimed_at.sql`: claim timestamp so abandoned executions can be released (required by the backend)
+
+The HNSW rewrite needs **pgvector 0.8+** (iterative index scans keep the per-project filter from starving results). On older pgvector it leaves the exact-scan function in place and raises a notice; upgrade the extension and re-run it.
 
 ## Deploy
 

@@ -31,10 +31,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         bool(settings.openai_key),
         bool(settings.hyperspell_key),
     )
-    # Background jobs run in-process, so a previous crash/restart may have left
-    # runs stuck in 'running'. Clear the stale ones so they don't 409 retries.
+    # Background jobs run in-process, so a crash may have left runs stuck in
+    # 'running'. Reap the ones already past STALE_RUN_AFTER; younger orphans
+    # are reaped once they pass it, by the check at the start of the next run.
     try:
-        await asyncio.to_thread(runs.reap_stale_runs, get_supabase())
+        await asyncio.wait_for(
+            asyncio.to_thread(runs.reap_stale_runs, get_supabase()), timeout=10
+        )
     except Exception as e:  # noqa: BLE001 — never block startup on housekeeping
         log.warning("startup reap of stale generation_runs failed: %s", e)
     yield

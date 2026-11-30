@@ -114,6 +114,24 @@ def test_slow_hyperspell_cannot_stall_the_answer(client, monkeypatch):
     assert elapsed < context.HYPERSPELL_TIMEOUT_S + 1.0
 
 
+def test_slow_embedding_backfill_cannot_stall_the_answer(client, monkeypatch):
+    async def slow_backfill(*_a, **_k):
+        await asyncio.sleep(3)
+
+    async def no_hyperspell(**_k):
+        raise RuntimeError("off")
+
+    monkeypatch.setattr(context, "BACKFILL_BUDGET_S", 0.1)
+    monkeypatch.setattr(
+        meeting_note_embeddings, "backfill_missing_meeting_note_embeddings", slow_backfill
+    )
+    monkeypatch.setattr(hyperspell, "search_with_answer", no_hyperspell)
+    t0 = time.monotonic()
+    r = client.post("/context/query", json={"projectId": "p1", "query": "ship"})
+    assert r.status_code == 200 and len(r.json()) == 1
+    assert time.monotonic() - t0 < 1.0
+
+
 def test_hyperspell_failure_degrades_to_local(client, monkeypatch):
     async def broken(**_k):
         raise RuntimeError("hyperspell 500")

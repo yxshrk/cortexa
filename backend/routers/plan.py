@@ -188,15 +188,23 @@ async def _run_pipeline_safe(
 
     try:
         await emit({"phase": "load", "kind": "start", "message": "Plan generation started", "percent": 0})
-        await _run_pipeline(
-            sb=sb,
-            project_id=project_id,
-            run_id=run_id,
-            week_start=week_start,
-            week_end=week_end,
-            hyperspell_user_id=hyperspell_user_id,
-            emit=emit,
+        await asyncio.wait_for(
+            _run_pipeline(
+                sb=sb,
+                project_id=project_id,
+                run_id=run_id,
+                week_start=week_start,
+                week_end=week_end,
+                hyperspell_user_id=hyperspell_user_id,
+                emit=emit,
+            ),
+            timeout=runs.MAX_RUN_DURATION.total_seconds(),
         )
+    except TimeoutError:
+        log.error("plan pipeline exceeded %s (run=%s)", runs.MAX_RUN_DURATION, run_id)
+        msg = f"Pipeline exceeded {runs.MAX_RUN_DURATION} and was stopped"
+        await emit({"phase": "finalize", "kind": "error", "message": msg})
+        await asyncio.to_thread(runs.mark_run_error, sb, run_id, msg)
     except Exception as e:
         log.exception("plan pipeline failed (run=%s)", run_id)
         await emit({"phase": "finalize", "kind": "error", "message": f"Pipeline failed: {e}"})

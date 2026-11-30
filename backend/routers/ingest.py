@@ -203,13 +203,21 @@ async def _run_ingest_pipeline_safe(
                 "percent": PCT_LOAD_START,
             }
         )
-        await _run_ingest_pipeline(
-            sb=sb,
-            project_id=project_id,
-            run_id=run_id,
-            hyperspell_user_id=hyperspell_user_id,
-            emit=emit,
+        await asyncio.wait_for(
+            _run_ingest_pipeline(
+                sb=sb,
+                project_id=project_id,
+                run_id=run_id,
+                hyperspell_user_id=hyperspell_user_id,
+                emit=emit,
+            ),
+            timeout=runs.MAX_RUN_DURATION.total_seconds(),
         )
+    except TimeoutError:
+        log.error("ingest pipeline exceeded %s (run=%s)", runs.MAX_RUN_DURATION, run_id)
+        msg = f"Ingest exceeded {runs.MAX_RUN_DURATION} and was stopped"
+        await emit({"phase": "finalize", "kind": "error", "message": msg})
+        await asyncio.to_thread(runs.mark_run_error, sb, run_id, msg)
     except Exception as e:
         log.exception("ingest pipeline failed")
         try:
@@ -403,12 +411,15 @@ async def _run_ingest_pipeline(
                 "ref_url": it.ref_url,
                 "source_created_at": it.source_created_at,
                 "source_updated_at": it.source_updated_at,
-                # ts drives the weekly window and recency ranking, so it must be
-                # when the document changed, not when we happened to ingest it.
-                "ts": it.source_updated_at or it.source_created_at or runs.now_iso(),
                 "embedding": vec,
             }
         )
+        # ts drives the weekly window and recency ranking, so it should be when
+        # the document changed, not when we happened to ingest it. Undated
+        # documents keep the insert default (first-seen time) and are never
+        # re-dated on later syncs.
+        if doc_ts := (it.source_updated_at or it.source_created_at):
+            rows[-1]["ts"] = doc_ts
 
     await emit(
         {

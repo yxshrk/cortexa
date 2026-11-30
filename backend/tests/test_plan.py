@@ -102,6 +102,17 @@ def test_reaper_leaves_live_runs_alone(sb):
     }
 
 
+def test_late_finish_cannot_resurrect_a_reaped_run(sb):
+    sb.tables["generation_runs"] = [{"id": "r", "status": "error", "error": "abandoned"}]
+    runs.finish_run(sb, "r")
+    assert sb.tables["generation_runs"][0]["status"] == "error"
+
+
+def test_reap_threshold_exceeds_max_run_duration():
+    # Guarantees a reaped run is dead, not merely slow.
+    assert runs.STALE_RUN_AFTER > runs.MAX_RUN_DURATION
+
+
 # ─── pipeline (background task) ───────────────────────────────────────────────
 def _fake_llm(fail_stage: str | None = None):
     async def call_with_tool(*, tool_name, **_k):
@@ -161,3 +172,22 @@ def test_failed_categorize_keeps_last_good_plan(sb, monkeypatch):
     assert run["status"] == "error"
     assert [i["id"] for i in sb.tables["plan_items"]] == ["old"]
     assert sb.tables["knowledge_documents"][0]["status"] == "error"
+
+
+def test_hung_pipeline_is_stopped_and_marked_error(sb, monkeypatch):
+    async def hang(**_k):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(runs, "MAX_RUN_DURATION", timedelta(seconds=0.2))
+    monkeypatch.setattr(llm, "call_with_tool", hang)
+    monkeypatch.setattr(plan, "get_supabase", lambda: sb)
+    monday, sunday = plan.current_iso_week_bounds()
+    sb.tables["generation_runs"] = [{"id": "r1", "project_id": "p1", "status": "running", "progress": []}]
+    asyncio.run(
+        plan._run_pipeline_safe(
+            project_id="p1", run_id="r1", week_start=monday, week_end=sunday,
+            hyperspell_user_id=None,
+        )
+    )
+    run = sb.tables["generation_runs"][0]
+    assert run["status"] == "error" and "exceeded" in run["error"]
