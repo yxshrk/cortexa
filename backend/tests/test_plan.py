@@ -164,13 +164,28 @@ def test_failed_synthesis_ends_in_error_not_ready(sb, monkeypatch):
 
 def test_failed_categorize_keeps_last_good_plan(sb, monkeypatch):
     monday, _ = plan.current_iso_week_bounds()
-    sb.tables["knowledge_documents"] = [
-        {"id": "d1", "project_id": "p1", "week_start": monday.isoformat(), "status": "ready"}
-    ]
+    good_doc = {"id": "d1", "project_id": "p1", "week_start": monday.isoformat(),
+                "status": "ready", "summary": "last good summary", "themes": ["billing"]}
+    sb.tables["knowledge_documents"] = [dict(good_doc)]
     sb.tables["plan_items"] = [{"id": "old", "knowledge_document_id": "d1", "title": "keep me"}]
     run = _run(sb, monkeypatch, fail_stage=categorizer.TOOL_NAME)
     assert run["status"] == "error"
     assert [i["id"] for i in sb.tables["plan_items"]] == ["old"]
+    # The document must still match the plan items it owns: the failed run's
+    # synthesis is discarded rather than written over the last good one.
+    assert sb.tables["knowledge_documents"] == [good_doc]
+
+
+def test_failed_drafting_after_replace_marks_doc_error(sb, monkeypatch):
+    """Once the new plan has started replacing the old one, a crash leaves a
+    partial plan, so the document is flagged instead of shown as ready."""
+
+    def boom(*_a, **_k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(plan, "_delete_plan_items_for_doc", boom)
+    run = _run(sb, monkeypatch)
+    assert run["status"] == "error" and "db down" in run["error"]
     assert sb.tables["knowledge_documents"][0]["status"] == "error"
 
 

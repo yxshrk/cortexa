@@ -18,9 +18,10 @@ Run outcome:
   * ``error``  — synthesis or categorization failed, or anything unexpected;
                  ``error`` holds the message and the trace has the details.
 
-Re-running for the same week replaces that week's plan_items (and, via
-ON DELETE CASCADE, their generated_actions) — but only after the new
-categorization succeeded, so a failed re-run never wipes the last good plan.
+Re-running for the same week replaces that week's knowledge document and its
+plan_items (and, via ON DELETE CASCADE, their generated_actions) — but only
+after both synthesis and categorization succeeded, so a re-run that fails in
+either LLM stage leaves the last good document and plan untouched.
 """
 from __future__ import annotations
 
@@ -256,16 +257,6 @@ async def _run_pipeline(
         }
     )
     synthesis = await synthesizer.synthesize(notes=notes, context=context, emit=emit)
-    doc_id = await asyncio.to_thread(
-        _upsert_knowledge_document,
-        sb,
-        project_id,
-        week_start,
-        week_end,
-        synthesis.document,
-        synthesis.note_ids,
-        synthesis.context_ids,
-    )
     doc = synthesis.document
     await emit(
         {
@@ -282,17 +273,39 @@ async def _run_pipeline(
                 )
             ),
             "percent": PCT_AFTER_SYNTH,
-            "extra": {"knowledge_document_id": doc_id},
         }
     )
 
+    # ── categorize (raises on LLM failure → run ends 'error') ─────────────
+    await emit(
+        {
+            "phase": "categorize",
+            "kind": "start",
+            "message": "Categorizing into bug fixes / new features / maintenance",
+            "percent": PCT_AFTER_SYNTH,
+        }
+    )
+    plan_items = await categorizer.categorize(doc, emit=emit)
+
+    # Both LLM stages succeeded. Only now overwrite this week's document, so a
+    # re-run that fails above leaves the last good document and plan untouched.
+    doc_id = await asyncio.to_thread(
+        _upsert_knowledge_document,
+        sb,
+        project_id,
+        week_start,
+        week_end,
+        doc,
+        synthesis.note_ids,
+        synthesis.context_ids,
+    )
     try:
-        items, inserted_actions = await _categorize_and_draft(
+        items, inserted_actions = await _replace_plan_items(
             sb=sb,
             project_id=project_id,
             run_id=run_id,
             doc_id=doc_id,
-            doc=doc,
+            items=plan_items,
             hyperspell_user_id=hyperspell_user_id,
             emit=emit,
         )
@@ -315,29 +328,18 @@ async def _run_pipeline(
     )
 
 
-async def _categorize_and_draft(
+async def _replace_plan_items(
     *,
     sb: Client,
     project_id: str,
     run_id: str,
     doc_id: str,
-    doc: dict[str, Any],
+    items: list[dict[str, Any]],
     hyperspell_user_id: str | None,
     emit: EmitFn,
 ) -> tuple[int, int]:
-    """Stage 2 + 3. Returns (plan items written, action drafts written)."""
-    await emit(
-        {
-            "phase": "categorize",
-            "kind": "start",
-            "message": "Categorizing into bug fixes / new features / maintenance",
-            "percent": PCT_AFTER_SYNTH,
-        }
-    )
-    items = await categorizer.categorize(doc, emit=emit)  # raises on LLM failure
-
-    # Only now replace last run's items for this doc: a failed categorization
-    # above leaves the previous plan intact.
+    """Swap last run's items for ``items``, then draft actions for each (stage 3).
+    Returns (plan items written, action drafts written)."""
     await asyncio.to_thread(_delete_plan_items_for_doc, sb, doc_id)
     await emit(
         {

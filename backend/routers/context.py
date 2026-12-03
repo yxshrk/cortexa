@@ -104,8 +104,8 @@ class ContextItem(BaseModel):
     score: float | None
 
 
-# (project_id, query) → (timestamp, list[ContextItem])
-_query_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+# (project_id, query, k) → (timestamp, list[ContextItem])
+_query_cache: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
 
 
 @router.post("/query", response_model=list[ContextItem])
@@ -116,7 +116,8 @@ async def context_query(
     if not project:
         raise HTTPException(404, f"project {body.projectId} not found")
 
-    cache_key = (body.projectId, body.query.strip().lower())
+    # k is part of the key: a cached k=6 answer must not be served to a k=24 ask.
+    cache_key = (body.projectId, body.query.strip().lower(), body.k)
     now = time.time()
     cached = _cache_get(_query_cache, cache_key, QUERY_CACHE_TTL_S, now)
     if cached is not None:

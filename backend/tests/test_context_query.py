@@ -141,6 +141,22 @@ def test_hyperspell_failure_degrades_to_local(client, monkeypatch):
     assert r.status_code == 200 and len(r.json()) == 1
 
 
+def test_cached_answer_is_not_reused_for_a_larger_k(client, sb, monkeypatch):
+    async def no_hyperspell(**_k):
+        raise RuntimeError("off")
+
+    monkeypatch.setattr(hyperspell, "search_with_answer", no_hyperspell)
+    sb.rpcs["search_context"] = lambda params: [
+        {"source": "drive", "id": f"d{i}", "title": None, "snippet": "ship", "ref_url": None,
+         "ts": None, "score": 0.9 - i / 100}
+        for i in range(params["p_limit"])
+    ]
+    small = client.post("/context/query", json={"projectId": "p1", "query": "ship", "k": 2})
+    large = client.post("/context/query", json={"projectId": "p1", "query": "ship", "k": 5})
+    assert len(small.json()) == 2
+    assert len(large.json()) == 5
+
+
 def test_unknown_project_404(client):
     r = client.post("/context/query", json={"projectId": "nope", "query": "x"})
     assert r.status_code == 404
