@@ -80,8 +80,8 @@ The SDK is sync; wrap calls in `asyncio.to_thread(...)` from async routes.
 
 ## Endpoints we expose
 
-All under `http://localhost:8000` in dev. Mutating endpoints require
-`Authorization: Bearer ${DEMO_TOKEN}`.
+All under `http://localhost:8000` in dev. All of them require
+`Authorization: Bearer <the signed-in user's Supabase access token>`.
 
 ### Connect / connections
 

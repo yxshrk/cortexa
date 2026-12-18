@@ -13,11 +13,25 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from dependencies import get_supabase
-from routers import actions, connect, context, ingest, meetings, memories, plan, realtime, search
+from routers import (
+    actions,
+    connect,
+    context,
+    github,
+    ingest,
+    meetings,
+    memories,
+    plan,
+    projects,
+    realtime,
+    search,
+)
 from services import runs
 from settings import get_settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# httpx logs full URLs at INFO, and GitHub's download links carry a token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("cortexa")
 
 settings = get_settings()
@@ -27,9 +41,10 @@ settings = get_settings()
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     log.info("Cortexa backend starting (env=%s, port=%s)", settings.env, settings.port)
     log.info(
-        "Configured: openai=%s hyperspell=%s",
+        "Configured: openai=%s hyperspell=%s github_app=%s",
         bool(settings.openai_key),
         bool(settings.hyperspell_key),
+        settings.github_configured,
     )
     # Background jobs run in-process, so a crash may have left runs stuck in
     # 'running'. Reap the ones already past STALE_RUN_AFTER; younger orphans
@@ -53,7 +68,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for module in (actions, connect, context, ingest, meetings, memories, plan, realtime, search):
+for module in (
+    actions, connect, context, github, ingest, meetings,
+    memories, plan, projects, realtime, search,
+):
     app.include_router(module.router)
 
 

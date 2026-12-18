@@ -6,12 +6,11 @@ import { MeetingContextBoard } from "./MeetingContextBoard";
 import { captureMeetingAudio, MeetingAudioError } from "@/lib/meetingAudio";
 import { connectRealtime, type ProjectContextItem, type RealtimeConnection } from "@/lib/realtime";
 import { queryProjectContext } from "@/lib/contextQuery";
+import { apiFetch, sessionHeaders } from "@/lib/api";
 import { supabase } from "@/lib/supabase";
 import type { VoiceNote } from "@/lib/voiceNoteSchema";
 
 type VoiceAgentStatus = "idle" | "loading" | "ready" | "listening" | "error";
-
-const DEFAULT_FASTAPI_URL = "http://localhost:8000";
 
 export function VoiceAgent({
   projectId,
@@ -32,10 +31,9 @@ export function VoiceAgent({
   async function loadBriefing() {
     setStatus("loading");
     setError(null);
-    const fastApiUrl = getFastApiUrl();
 
     try {
-      setBriefing(await fetchBriefing(fastApiUrl));
+      setBriefing(await fetchBriefing());
       setStatus("ready");
     } catch (err) {
       setStatus("error");
@@ -54,13 +52,12 @@ export function VoiceAgent({
   async function startListener(mode: "meet" | "mic") {
     setError(null);
     setStatus("loading");
-    const fastApiUrl = getFastApiUrl();
 
     try {
-      const activeBriefing = briefing ?? (await fetchBriefing(fastApiUrl));
+      const activeBriefing = briefing ?? (await fetchBriefing());
       setBriefing(activeBriefing);
 
-      const token = await getRealtimeToken(fastApiUrl);
+      const token = await getRealtimeToken();
       if (!token.value) throw new Error("Token response missing value.");
 
       const stream =
@@ -83,11 +80,8 @@ export function VoiceAgent({
         stream,
         token: token.value,
         briefingPrompt: buildBriefingPrompt(activeBriefing),
-        projectId,
-        fastApiUrl,
         queryContext: (query) =>
           queryProjectContext({
-            fastApiUrl,
             projectId,
             query,
             k: 6,
@@ -114,9 +108,9 @@ export function VoiceAgent({
     }
   }
 
-  async function fetchBriefing(fastApiUrl: string) {
+  async function fetchBriefing() {
     setStatus("loading");
-    const res = await fetch(`${fastApiUrl}/context/briefing?projectId=${projectId}`);
+    const res = await apiFetch(`/context/briefing?projectId=${projectId}`);
     if (!res.ok) throw new Error(`Briefing failed: ${res.status}`);
     const data = (await res.json()) as Briefing;
     setStatus("ready");
@@ -131,12 +125,10 @@ export function VoiceAgent({
 
   async function runManualContextQuery() {
     const query = manualQuery.trim();
-    const fastApiUrl = getFastApiUrl();
-    if (!query || !fastApiUrl) return;
+    if (!query) return;
 
     try {
       const items = await queryProjectContext({
-        fastApiUrl,
         projectId,
         query,
         k: 6,
@@ -163,7 +155,7 @@ export function VoiceAgent({
 
       const res = await fetch("/api/voice/summarize", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: await sessionHeaders(),
         body: JSON.stringify({
           transcript_chunk: transcript,
           briefing: activeBriefing,
@@ -276,8 +268,8 @@ function buildBriefingPrompt(briefing: Briefing) {
   ].join("\n");
 }
 
-async function getRealtimeToken(fastApiUrl: string) {
-  const response = await fetch(`${fastApiUrl}/rt/token`, {
+async function getRealtimeToken() {
+  const response = await apiFetch("/rt/token", {
     method: "POST",
   });
 
@@ -286,8 +278,4 @@ async function getRealtimeToken(fastApiUrl: string) {
   }
 
   return (await response.json()) as { value?: string };
-}
-
-function getFastApiUrl() {
-  return process.env.NEXT_PUBLIC_FASTAPI_URL ?? DEFAULT_FASTAPI_URL;
 }

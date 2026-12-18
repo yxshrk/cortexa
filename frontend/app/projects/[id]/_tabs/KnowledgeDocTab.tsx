@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { FASTAPI_URL, authHeaders, supabase } from "@/lib/supabase";
+import { apiFetch } from "@/lib/api";
+import { supabase } from "@/lib/supabase";
 
 type BulletItem = string | Record<string, unknown>;
 
@@ -192,9 +193,8 @@ export default function KnowledgeDocTab({ projectId }: { projectId: string }) {
     setBusy(true);
     setGenerateError(null);
     try {
-      const r = await fetch(`${FASTAPI_URL}/plan/generate`, {
+      const r = await apiFetch("/plan/generate", {
         method: "POST",
-        headers: authHeaders(),
         body: JSON.stringify({ projectId }),
       });
       if (r.status === 409) {

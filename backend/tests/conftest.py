@@ -13,14 +13,21 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from supabase_auth.errors import AuthInvalidJwtError
 
 # Settings are read (and lru_cached) on first use; set required vars up front.
 os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SERVICE_ROLE_KEY", "test-service-role")
-os.environ.setdefault("DEMO_TOKEN", "test-token")
 os.environ.setdefault("OPENAI_KEY", "sk-test")
 
-AUTH = {"Authorization": "Bearer test-token"}
+# Two signed-in users. u1 is a member of project p1; u2 is a member of nothing.
+USERS = {
+    "u1-token": {"sub": "u1", "role": "authenticated", "email": "u1@example.com"},
+    "u2-token": {"sub": "u2", "role": "authenticated", "email": "u2@example.com"},
+    "anon-key": {"role": "anon"},
+}
+AUTH = {"Authorization": "Bearer u1-token"}
+OUTSIDER = {"Authorization": "Bearer u2-token"}
 
 
 class _Result:
@@ -135,8 +142,16 @@ class _Rpc:
         return _Result(self._fn(self._params))
 
 
+class _Auth:
+    def get_claims(self, jwt: str) -> dict[str, Any]:
+        if jwt not in USERS:
+            raise AuthInvalidJwtError("Invalid JWT signature")
+        return {"claims": USERS[jwt]}
+
+
 class FakeSupabase:
     def __init__(self) -> None:
+        self.auth = _Auth()
         self.tables: dict[str, list[dict[str, Any]]] = {}
         self.rpcs: dict[str, Callable[[dict[str, Any]], Any]] = {}
         # Callables (table, new_row, existing_rows) that may raise to emulate
@@ -171,4 +186,6 @@ def one_active_run_per_window(table: str, row: dict, existing: list[dict]) -> No
 def sb() -> FakeSupabase:
     fake = FakeSupabase()
     fake.insert_checks.append(one_active_run_per_window)
+    fake.tables["projects"] = [{"id": "p1", "name": "P1"}]
+    fake.tables["project_members"] = [{"project_id": "p1", "user_id": "u1"}]
     return fake

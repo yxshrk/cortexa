@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from dependencies import get_supabase
 from routers import actions
 from services import executors
-from tests.conftest import AUTH
+from tests.conftest import AUTH, OUTSIDER
 
 
 @pytest.fixture
@@ -37,6 +37,7 @@ def client(sb):
 def _action(sb, status: str, **extra) -> str:
     row = {
         "id": "a1",
+        "project_id": "p1",
         "action_type": "linear_ticket",
         "payload": {"title": "Fix login"},
         "status": status,
@@ -46,9 +47,10 @@ def _action(sb, status: str, **extra) -> str:
     return row["id"]
 
 
-def test_requires_token(client, sb, calls):
+def test_only_project_members_can_execute(client, sb, calls):
     _action(sb, "draft")
     assert client.post("/actions/a1/execute").status_code == 401
+    assert client.post("/actions/a1/execute", headers=OUTSIDER).status_code == 404
     assert calls == []
 
 
@@ -106,7 +108,8 @@ def test_executor_error_marks_failed(client, sb, monkeypatch):
     _action(sb, "draft")
     r = client.post("/actions/a1/execute", headers=AUTH)
     assert r.status_code == 502
-    assert sb.tables["generated_actions"][0]["status"] == "failed"
+    row = sb.tables["generated_actions"][0]
+    assert row["status"] == "failed" and row["error"] == "linear down"
 
 
 def test_unknown_action_404(client, sb):

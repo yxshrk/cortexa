@@ -206,3 +206,16 @@ def test_hung_pipeline_is_stopped_and_marked_error(sb, monkeypatch):
     )
     run = sb.tables["generation_runs"][0]
     assert run["status"] == "error" and "exceeded" in run["error"]
+
+
+def test_regenerating_keeps_items_with_a_running_or_finished_action(sb):
+    sb.tables["plan_items"] = [{"id": i, "knowledge_document_id": "d1"} for i in ("a", "b", "c", "d")]
+    sb.tables["generated_actions"] = [
+        {"id": "1", "plan_item_id": "a", "status": "executing"},
+        {"id": "2", "plan_item_id": "a", "status": "draft"},
+        {"id": "3", "plan_item_id": "b", "status": "executed"},
+        {"id": "4", "plan_item_id": "c", "status": "failed"},
+    ]
+    plan._delete_plan_items_for_doc(sb, "d1")
+    assert [i["id"] for i in sb.tables["plan_items"]] == ["a", "b"]
+    assert [a["id"] for a in sb.tables["generated_actions"]] == ["1", "3"]

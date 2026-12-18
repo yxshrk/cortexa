@@ -1,18 +1,20 @@
 # backend/
 
-FastAPI service for Cortexa: connector ingest, retrieval for the voice agent, the weekly planning pipeline, and action execution. It is the only component that holds the Supabase service-role key and the OpenAI / Hyperspell secrets.
+FastAPI service for Cortexa: connector ingest, retrieval for the voice agent, the weekly planning pipeline, and action execution. It is the only component that holds the Supabase service-role key and the Hyperspell, Claude and GitHub App secrets.
 
 ## Layout
 
 ```
 main.py                     app, CORS, lifespan (reaps orphaned runs on startup), /health
-settings.py                 env config (pydantic-settings); refuses to start without DEMO_TOKEN
-dependencies.py             require_demo_token (bearer gate), get_supabase (service-role client)
+settings.py                 env config (pydantic-settings)
+dependencies.py             get_current_user (verifies the Supabase session), get_supabase (service-role client)
 routers/
   context.py                POST /context/query (voice agent RAG), GET /context/briefing
   ingest.py                 POST /ingest/hyperspell (background job), DELETE /ingest/document/{id}
   plan.py                   POST /plan/generate (background job: synthesize → categorize → draft)
-  actions.py                POST /actions/{id}/execute (exactly-once dispatch of an approved draft)
+  actions.py                POST /actions/{id}/execute (claims an approved draft; GitHub runs as a background job)
+  github.py                 connect a GitHub account, link a repo to a project
+  projects.py               POST /projects
   realtime.py               POST /rt/token (mints an ephemeral OpenAI Realtime secret)
   meetings.py               POST /meetings/start, POST /meetings/{id}/end
   connect.py                Hyperspell OAuth: /connect/start, /status, /integrations, /revoke
@@ -23,7 +25,12 @@ services/
   categorizer.py            stage 2: knowledge_document → validated plan_items
   action_drafter.py         stage 3: plan_item → Linear / GitHub PR / Devin drafts
   code_refs.py              code references per item (Hyperspell GitHub, fixture fallback)
-  executors.py              Linear / GitHub / Devin executors (stubbed)
+  access.py                 require_project: the membership check every route goes through
+  code_fix.py               github_pr end to end: repo → Claude → branch → draft PR
+  code_agent.py             Claude's tool loop
+  workspace.py              in-memory repo copy, and what may be read or written
+  github_app.py             GitHub App client (OAuth, installation tokens, commits, PRs)
+  executors.py              Linear / Devin executors (stubbed)
   runs.py                   generation_runs lifecycle + stale-run reaper
   progress.py               live progress trace on generation_runs.progress
   embeddings.py             text-embedding-3-small, batched
@@ -38,15 +45,19 @@ tests/                      pytest suite (no database or network needed)
 
 ## Endpoints
 
-| Endpoint | Auth | Notes |
-|---|---|---|
-| `POST /context/query` | open | Called by the voice agent mid-meeting. Local pgvector search and Hyperspell (0.5 s cap) run concurrently, then hybrid rerank. Response shape is frozen. |
-| `GET /context/briefing` | open | Cheap 7-day summary, cached per project per day. |
-| `POST /rt/token` | open | Ephemeral Realtime secret; the real OpenAI key never reaches the browser. |
-| `POST /ingest/hyperspell` | token | Returns `runId` immediately; progress streams over Realtime. 409 if one is already running. |
-| `POST /plan/generate` | token | Same job pattern. One active run per project per ISO week. |
-| `POST /actions/{id}/execute` | token | Atomically claims a `draft`/`failed` action, then dispatches. Concurrent duplicate → 409 or the stored URL. A claim abandoned by a crash is released after 10 minutes. |
-| `/connect/*`, `/meetings/*` | token for writes | Hyperspell OAuth and meeting lifecycle. |
+Every endpoint except `/health` needs a signed-in user's Supabase access token as a bearer token, and anything in a project needs membership of it. Non-members get the same 404 as a project that doesn't exist. `tests/test_access.py` checks the login on every route in the OpenAPI schema, and membership on every route that takes a project.
+
+| Endpoint | Notes |
+|---|---|
+| `POST /context/query` | Called by the voice agent mid-meeting. Local pgvector search and Hyperspell (0.5 s cap) run concurrently, then hybrid rerank. Response shape is frozen. |
+| `GET /context/briefing` | Cheap 7-day summary, cached per project per day. |
+| `POST /rt/token` | Ephemeral Realtime secret; the real OpenAI key never reaches the browser. |
+| `POST /ingest/hyperspell` | Returns `runId` immediately; progress streams over Realtime. 409 if one is already running. |
+| `POST /plan/generate` | Same job pattern. One active run per project per ISO week. |
+| `POST /actions/{id}/execute` | Atomically claims a `draft`/`failed` action, then dispatches. Concurrent duplicate → 409 or the stored URL. `github_pr` returns 202 and finishes in the background, capped at 15 minutes. A claim abandoned by a crash is released after 20. |
+| `/github/*` | Connect an account, list and link repositories. See [docs/github-code-fixes.md](../docs/github-code-fixes.md). |
+| `POST /projects` | Creates a project owned by the caller. |
+| `/connect/*`, `/meetings/*` | Hyperspell OAuth and meeting lifecycle. |
 
 Full request/response schemas are at `/docs` (OpenAPI) when the server is running.
 
@@ -68,15 +79,15 @@ cp .env.example .env
 uvicorn main:app --reload --port 8000
 ```
 
-Required env: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` (service role, never the anon key), `DEMO_TOKEN`, `OPENAI_KEY`. Optional: `HYPERSPELL_KEY`, `CORS_ORIGINS`, `HYPERSPELL_GITHUB_AVAILABLE`. See [`.env.example`](.env.example).
+Required env: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` (service role, never the anon key), `OPENAI_KEY`. Optional: `HYPERSPELL_KEY`, `ANTHROPIC_API_KEY` and the `GITHUB_*` App settings (code fixes), `CORS_ORIGINS`, `HYPERSPELL_GITHUB_AVAILABLE`. See [`.env.example`](.env.example).
 
 Apply the database migrations first (see the [root README](../README.md#running-it-locally)). `python scripts/check_schema.py` verifies the live schema matches.
 
 ## Tests
 
 ```bash
-pytest          # 45 tests, ~1.5 s
+pytest
 ruff check .
 ```
 
-`tests/conftest.py` provides `FakeSupabase`, an in-memory implementation of the query-builder subset the app uses (including the partial unique index), so the routers and the full plan pipeline run unmodified with stubbed LLM calls.
+`tests/conftest.py` provides `FakeSupabase`, an in-memory implementation of the query-builder subset the app uses (including the partial unique index), so the routers and the full plan pipeline run unmodified with stubbed LLM calls. `tests/fakes.py` provides fake GitHub and Claude servers at the HTTP layer, so the real client code and SDK run against them.

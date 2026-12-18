@@ -3,7 +3,7 @@ One-shot schema sanity check.
 
 Reads SUPABASE_URL + SUPABASE_KEY (or SUPABASE_SERVICE_ROLE_KEY) from .env,
 introspects PostgREST, prints per-table column sets, and diffs against
-the expected schema from supabase/migration_to_v2.sql.
+the expected schema (supabase/migration_to_v2.sql plus migrations/).
 
 Run:    cd backend && python3 scripts/check_schema.py
 """
@@ -50,7 +50,7 @@ if key.startswith("sb_publishable_"):
     sys.exit("That's the PUBLISHABLE key (frontend). Backend needs the SECRET key (sb_secret_*).")
 
 
-# ─── expected schema (from supabase/migration_to_v2.sql) ──────────────────────
+# ─── expected schema (migration_to_v2.sql + migrations/) ──────────────────────
 EXPECTED: dict[str, set[str]] = {
     "projects": {"id", "name", "repo_url", "hyperspell_user_id", "created_at"},
     "meetings": {"id", "project_id", "title", "started_at", "ended_at", "status"},
@@ -83,6 +83,13 @@ EXPECTED: dict[str, set[str]] = {
     "generated_actions": {
         "id", "plan_item_id", "project_id", "generation_run_id",
         "action_type", "payload", "status", "external_url", "created_at",
+        "claimed_at", "error", "progress", "executed_by",
+    },
+    "project_members": {"project_id", "user_id", "role", "created_at"},
+    "github_accounts": {"user_id", "github_user_id", "login", "connected_at"},
+    "github_repo_grants": {"user_id", "repo_id", "installation_id", "full_name", "private"},
+    "project_repositories": {
+        "project_id", "repo_id", "installation_id", "full_name", "linked_by", "linked_at",
     },
 }
 
@@ -103,7 +110,7 @@ for t in present_tables:
     print(f"  {t}")
 
 # ─── diff ─────────────────────────────────────────────────────────────────────
-print("\n── Diff vs expected (migration_to_v2.sql) ──")
+print("\n── Diff vs expected (migration_to_v2.sql + migrations/) ──")
 ok = True
 for table, expected_cols in EXPECTED.items():
     if table not in defs:

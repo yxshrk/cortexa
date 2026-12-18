@@ -35,14 +35,14 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 from supabase import Client
 
-from dependencies import get_supabase, require_demo_token
+from dependencies import User, get_current_user, get_supabase
 from services import (
+    access,
     action_drafter,
     categorizer,
     code_refs,
     progress,
     runs,
-    supabase_writer,
     synthesizer,
 )
 from services.llm import EmitFn
@@ -97,16 +97,14 @@ def _plural(n: int, word: str) -> str:
 @router.post(
     "/generate",
     response_model=GenerateResponse,
-    dependencies=[Depends(require_demo_token)],
 )
 async def generate_plan(
     body: GenerateBody,
     bg: BackgroundTasks,
+    user: User = Depends(get_current_user),
     sb: Client = Depends(get_supabase),
 ) -> GenerateResponse:
-    project = await asyncio.to_thread(supabase_writer.get_project, sb, body.projectId)
-    if not project:
-        raise HTTPException(404, f"project {body.projectId} not found")
+    project = await asyncio.to_thread(access.require_project, sb, user, body.projectId)
 
     week_start, week_end = current_iso_week_bounds()
 
@@ -539,7 +537,28 @@ def _insert_action_drafts(
 
 
 def _delete_plan_items_for_doc(sb: Client, doc_id: str) -> None:
-    sb.table("plan_items").delete().eq("knowledge_document_id", doc_id).execute()
+    """Clear the last plan, except items whose action is running or done: those
+    have a pull request (or are about to), and deleting them would lose its link.
+
+    Unstarted actions go first, in one conditional delete, so a click on Execute
+    at the same moment either claims the action (and keeps it) or finds it gone.
+    """
+    items = (
+        sb.table("plan_items").select("id").eq("knowledge_document_id", doc_id).execute().data or []
+    )
+    ids = [i["id"] for i in items]
+    if not ids:
+        return
+    sb.table("generated_actions").delete().in_("plan_item_id", ids).in_(
+        "status", ["draft", "failed"]
+    ).execute()
+    kept = (
+        sb.table("generated_actions").select("plan_item_id").in_("plan_item_id", ids).execute().data
+        or []
+    )
+    unstarted = set(ids) - {a["plan_item_id"] for a in kept}
+    if unstarted:
+        sb.table("plan_items").delete().in_("id", sorted(unstarted)).execute()
 
 
 def _set_doc_status(sb: Client, doc_id: str, status: str) -> None:

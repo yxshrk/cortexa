@@ -1,9 +1,8 @@
 """Meeting CRUD: start a new live meeting + end an existing one.
 
-Browser anon role can SELECT from `meetings` (Jin's RLS policy) but cannot
-INSERT — so the voice agent's frontend can't create a meeting on its own.
-This router exposes a thin auth-gated wrapper that uses the service-role
-client to create + end meetings, so the Meeting Notes UI can offer a
+The browser can read its projects' meetings but RLS doesn't let it insert or
+update them. This router creates and ends them with the service-role client,
+after checking membership, so the Meeting Notes UI can offer a
 "+ New" button.
 """
 from __future__ import annotations
@@ -16,8 +15,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from supabase import Client
 
-from dependencies import get_supabase, require_demo_token
-from services import supabase_writer
+from dependencies import User, get_current_user, get_supabase
+from services import access
 
 router = APIRouter(prefix="/meetings", tags=["meetings"])
 log = logging.getLogger(__name__)
@@ -44,17 +43,15 @@ class MeetingResponse(BaseModel):
 @router.post(
     "/start",
     response_model=MeetingResponse,
-    dependencies=[Depends(require_demo_token)],
 )
 def start_meeting(
     body: StartMeetingBody,
+    user: User = Depends(get_current_user),
     sb: Client = Depends(get_supabase),
 ) -> MeetingResponse:
     """Insert a new `meetings` row in `live` status. The voice agent will
     write `meeting_notes` and `meeting_transcript_chunks` against this id."""
-    project = supabase_writer.get_project(sb, body.projectId)
-    if not project:
-        raise HTTPException(404, f"project {body.projectId} not found")
+    access.require_project(sb, user, body.projectId)
 
     title = (body.title or _default_title()).strip() or _default_title()
     row = {
@@ -78,10 +75,10 @@ def start_meeting(
 @router.post(
     "/{meeting_id}/end",
     response_model=MeetingResponse,
-    dependencies=[Depends(require_demo_token)],
 )
 def end_meeting(
     meeting_id: str,
+    user: User = Depends(get_current_user),
     sb: Client = Depends(get_supabase),
 ) -> MeetingResponse:
     """Flip a meeting to `ended` and stamp `ended_at`. Idempotent."""
@@ -92,6 +89,7 @@ def end_meeting(
     if not rows:
         raise HTTPException(404, f"meeting {meeting_id} not found")
     current = rows[0]
+    access.require_project(sb, user, current.get("project_id"))
 
     if current.get("status") == "ended":
         return _to_response(current)
