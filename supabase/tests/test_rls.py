@@ -1,6 +1,6 @@
 """Applies every migration to a real Postgres and checks who can see what.
 
-    DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres \
+    DATABASE_URL=postgresql://postgres@localhost:5432/postgres \
         pytest supabase/tests
 
 Needs a superuser on a server with pgvector. Runs in a database it creates and

@@ -90,7 +90,7 @@ select '<project id>', id from auth.users where email = 'teammate@example.com';
 ## Tests
 
 ```bash
-DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres pytest supabase/tests
+DATABASE_URL=postgresql://postgres@localhost:5432/postgres pytest supabase/tests
 ```
 
 Needs a Postgres server with pgvector. The tests create and drop their own database.
