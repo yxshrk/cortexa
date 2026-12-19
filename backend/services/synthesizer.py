@@ -20,8 +20,12 @@ from services import llm
 
 log = logging.getLogger(__name__)
 
-# Cap on rows of each kind put in the prompt, to keep it small and fast.
+# Cap on rows of each kind put in the prompt.
 MAX_INPUT_ROWS = 80
+# Characters of document text in the prompt (about 20,000 tokens), shared out so
+# that short documents go in whole and long ones split what is left.
+DOCUMENT_BUDGET = 80_000
+MAX_DOCUMENT_CHARS = 8_000
 
 SYSTEM = """You are a senior PM synthesizing a project's last 7 days of meeting notes and external context (Slack, Drive, Notion) into a structured weekly knowledge document.
 
@@ -61,9 +65,20 @@ TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
-def _truncate(text: str, n: int = 1200) -> str:
+def _truncate(text: str, n: int) -> str:
     text = (text or "").strip()
     return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def excerpts(texts: list[str]) -> list[str]:
+    """The texts, cut so that together they fit the budget. The shortest are
+    served first, so whatever they don't need goes to the longer ones."""
+    out = [""] * len(texts)
+    left = DOCUMENT_BUDGET
+    for served, i in enumerate(sorted(range(len(texts)), key=lambda i: len(texts[i]))):
+        out[i] = _truncate(texts[i], min(MAX_DOCUMENT_CHARS, left // (len(texts) - served)))
+        left -= len(out[i])
+    return out
 
 
 def _format_inputs(notes: list[dict[str, Any]], context: list[dict[str, Any]]) -> str:
@@ -71,19 +86,18 @@ def _format_inputs(notes: list[dict[str, Any]], context: list[dict[str, Any]]) -
         f"- [{n.get('type', 'fyi')}] {_truncate(str(n.get('text', '')), 600)}"
         for n in notes
     ]
-    ctx_lines = [
-        (
-            f"- [{c.get('source')}] "
-            f"{_truncate(str(c.get('title') or c.get('snippet') or ''), 400)}"
-            + (f" ({c.get('author')})" if c.get('author') else "")
-        )
-        for c in context
+    texts = excerpts([str(c.get("full_text") or c.get("snippet") or "") for c in context])
+    documents = [
+        f"### [{c.get('source')}] {c.get('title') or '(untitled)'}"
+        + (f" ({c.get('author')})" if c.get("author") else "")
+        + f"\n{text}"
+        for c, text in zip(context, texts, strict=True)
     ]
     parts = []
     if note_lines:
         parts.append("MEETING NOTES (last 7 days):\n" + "\n".join(note_lines))
-    if ctx_lines:
-        parts.append("PROJECT CONTEXT (last 7 days):\n" + "\n".join(ctx_lines))
+    if documents:
+        parts.append("DOCUMENTS (changed in the last 7 days):\n\n" + "\n\n".join(documents))
     if not parts:
         parts.append("(no recent inputs)")
     return "\n\n".join(parts)

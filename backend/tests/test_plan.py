@@ -50,6 +50,29 @@ def test_synthesizer_records_only_rows_the_model_saw(monkeypatch):
     assert out.document["themes"] == ["a"]  # JSON-string list is repaired
 
 
+def test_the_model_reads_what_documents_say_not_just_their_titles(sb, monkeypatch):
+    prompts = {}
+    answer = _fake_llm()
+
+    async def record(*, tool_name, user, **k):
+        prompts.setdefault(tool_name, user)
+        return await answer(tool_name=tool_name, **k)
+
+    sb.tables["project_context"] = [
+        {"id": "c1", "project_id": "p1", "source": "drive", "title": "Auth RFC", "snippet": "Rotate keys",
+         "full_text": "Rotate keys every 30 days.", "ts": runs.now_iso()}]
+    _run(sb, monkeypatch, llm_call=record)
+    assert "Auth RFC\nRotate keys every 30 days." in prompts[synthesizer.TOOL_NAME]
+    assert "D1 [drive] Auth RFC: Rotate keys" in prompts[categorizer.TOOL_NAME]
+
+
+def test_long_documents_share_the_prompt_and_short_ones_fit_whole(monkeypatch):
+    monkeypatch.setattr(synthesizer, "DOCUMENT_BUDGET", 1000)
+    out = synthesizer.excerpts(["a" * 5000, "short", "b" * 5000, ""])
+    assert out[1] == "short" and out[3] == ""
+    assert sum(map(len, out)) <= 1000 and min(len(out[0]), len(out[2])) > 450
+
+
 # ─── endpoint ─────────────────────────────────────────────────────────────────
 @pytest.fixture
 def client(sb, monkeypatch):
@@ -134,12 +157,12 @@ def _fake_llm(fail_stage: str | None = None):
     return call_with_tool
 
 
-def _run(sb, monkeypatch, fail_stage=None):
-    monkeypatch.setattr(llm, "call_with_tool", _fake_llm(fail_stage))
+def _run(sb, monkeypatch, fail_stage=None, llm_call=None):
+    monkeypatch.setattr(llm, "call_with_tool", llm_call or _fake_llm(fail_stage))
     monkeypatch.setattr(plan, "get_supabase", lambda: sb)
     monday, sunday = plan.current_iso_week_bounds()
     sb.tables.setdefault("generation_runs", []).append(
-        {"id": "r1", "project_id": "p1", "status": "running", "progress": []}
+        {"id": "r1", "project_id": "p1", "status": "running", "week_start": monday.isoformat(), "progress": []}
     )
     asyncio.run(
         plan._run_pipeline_safe(
@@ -180,17 +203,30 @@ def test_failed_categorize_keeps_last_good_plan(sb, monkeypatch):
     assert sb.tables["knowledge_documents"] == [good_doc]
 
 
-def test_failed_drafting_after_replace_marks_doc_error(sb, monkeypatch):
-    """Once the new plan has started replacing the old one, a crash leaves a
-    partial plan, so the document is flagged instead of shown as ready."""
+def with_old_plan(sb):
+    monday, _ = plan.current_iso_week_bounds()
+    sb.tables["knowledge_documents"] = [
+        {"id": "d1", "project_id": "p1", "week_start": monday.isoformat(), "status": "ready", "summary": "old"}]
+    sb.tables["plan_items"] = [{"id": "old", "knowledge_document_id": "d1", "title": "keep me"}]
+    return [dict(d) for d in sb.tables["knowledge_documents"]]
 
-    def boom(*_a, **_k):
-        raise RuntimeError("db down")
 
-    monkeypatch.setattr(plan, "_delete_plan_items_for_doc", boom)
-    run = _run(sb, monkeypatch)
-    assert run["status"] == "error" and "db down" in run["error"]
-    assert sb.tables["knowledge_documents"][0]["status"] == "error"
+@pytest.mark.parametrize("problem", ["hangs while drafting", "save fails", "stopped meanwhile"])
+def test_a_rerun_that_fails_late_keeps_the_last_plan(sb, monkeypatch, problem):
+    before = with_old_plan(sb)
+    if problem == "hangs while drafting":
+        async def hang(**_k):
+            await asyncio.sleep(5)
+
+        monkeypatch.setattr(runs, "MAX_RUN_DURATION", timedelta(seconds=0.3))
+        monkeypatch.setattr(plan.action_drafter, "draft_actions", hang)
+    elif problem == "save fails":
+        del sb.rpcs["save_plan"]
+    else:
+        sb.rpcs["save_plan"] = lambda _p: None
+    assert _run(sb, monkeypatch)["status"] == "error"
+    assert sb.tables["knowledge_documents"] == before
+    assert [i["id"] for i in sb.tables["plan_items"]] == ["old"]
 
 
 def test_hung_pipeline_is_stopped_and_marked_error(sb, monkeypatch):
@@ -209,19 +245,6 @@ def test_hung_pipeline_is_stopped_and_marked_error(sb, monkeypatch):
     )
     run = sb.tables["generation_runs"][0]
     assert run["status"] == "error" and "exceeded" in run["error"]
-
-
-def test_regenerating_keeps_items_with_a_running_or_finished_action(sb):
-    sb.tables["plan_items"] = [{"id": i, "knowledge_document_id": "d1"} for i in ("a", "b", "c", "d")]
-    sb.tables["generated_actions"] = [
-        {"id": "1", "plan_item_id": "a", "status": "executing"},
-        {"id": "2", "plan_item_id": "a", "status": "draft"},
-        {"id": "3", "plan_item_id": "b", "status": "executed"},
-        {"id": "4", "plan_item_id": "c", "status": "failed"},
-    ]
-    plan._delete_plan_items_for_doc(sb, "d1")
-    assert [i["id"] for i in sb.tables["plan_items"]] == ["a", "b"]
-    assert [a["id"] for a in sb.tables["generated_actions"]] == ["1", "3"]
 
 
 # ─── where an item came from, and which files it is about ─────────────────────

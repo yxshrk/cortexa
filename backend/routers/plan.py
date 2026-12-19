@@ -14,14 +14,14 @@ Idempotency is enforced by the database: the partial unique index
 run with 200 instead.
 
 Run outcome:
-  * ``ready``  — all stages completed (individual action drafts may be empty).
-  * ``error``  — synthesis or categorization failed, or anything unexpected;
+  * ``ready``  — the plan is saved (an item may have no drafts if drafting failed).
+  * ``error``  — a stage or the save failed, or the run took too long;
                  ``error`` holds the message and the trace has the details.
 
-Re-running for the same week replaces that week's knowledge document and its
-plan_items (and, via ON DELETE CASCADE, their generated_actions) — but only
-after both synthesis and categorization succeeded, so a re-run that fails in
-either LLM stage leaves the last good document and plan untouched.
+The plan is written from the notes and documents of the last seven days and filed
+under the current ISO week. Generating again in the same week replaces it, in one
+transaction at the very end (``save_plan``), so a run that fails or times out at
+any stage leaves the last plan as it was.
 """
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ from services import (
 )
 from services.github_app import GitHubError, get_github_app
 from services.llm import EmitFn
-from services.sources import Source, label_sources
+from services.sources import label_sources
 from services.workspace import Workspace
 
 router = APIRouter(prefix="/plan", tags=["plan"])
@@ -63,6 +63,7 @@ PCT_AFTER_SYNTH = 35
 PCT_AFTER_CATEGORIZE = 50
 PCT_BEFORE_FINALIZE = 95
 PCT_DONE = 100
+DRAFT_CONCURRENCY = 4
 
 
 # ─── request / response ───────────────────────────────────────────────────────
@@ -232,7 +233,7 @@ async def _run_pipeline(
             _select_recent,
             sb,
             "project_context",
-            "id,source,title,snippet,author,ref_url,ts",
+            "id,source,title,snippet,full_text,author",
             project_id,
             cutoff,
         ),
@@ -292,43 +293,36 @@ async def _run_pipeline(
     plan_items = await categorizer.categorize(doc, sources, emit=emit)
     repo = await _load_repository(sb, project_id, user_id, emit)
 
-    # Both LLM stages succeeded. Only now overwrite this week's document, so a
-    # re-run that fails above leaves the last good document and plan untouched.
-    doc_id = await asyncio.to_thread(
-        _upsert_knowledge_document,
-        sb,
-        project_id,
-        week_start,
-        week_end,
-        doc,
-        synthesis.note_ids,
-        synthesis.context_ids,
+    await emit(
+        {
+            "phase": "categorize",
+            "kind": "end",
+            "message": f"{_plural(len(plan_items), 'plan item')} found",
+            "percent": PCT_AFTER_CATEGORIZE,
+            "extra": {"items": len(plan_items)},
+        }
     )
-    try:
-        items, inserted_actions = await _replace_plan_items(
-            sb=sb,
-            project_id=project_id,
-            run_id=run_id,
-            doc_id=doc_id,
-            items=plan_items,
-            repo=repo,
-            emit=emit,
-        )
-    except Exception:
-        await asyncio.to_thread(_set_doc_status, sb, doc_id, "error")
-        raise
 
-    # ── finalize ─────────────────────────────────────────────────────────
-    await asyncio.to_thread(_set_doc_status, sb, doc_id, "ready")
-    await asyncio.to_thread(runs.finish_run, sb, run_id)
+    # ── draft actions, then save everything at once ──────────────────────
+    items = await _draft_all(plan_items, repo, emit)
+    document = {
+        **doc,
+        "source_meeting_note_ids": synthesis.note_ids,
+        "source_project_context_ids": synthesis.context_ids,
+    }
+    params = {"p_run_id": run_id, "p_week_end": week_end.isoformat(), "p_document": document, "p_items": items}
+    doc_id = (await asyncio.to_thread(sb.rpc("save_plan", params).execute)).data
+    if not doc_id:
+        raise RuntimeError("the run was stopped before its plan was saved")
+
+    actions = sum(len(i["actions"]) for i in items)
     await emit(
         {
             "phase": "finalize",
             "kind": "end",
-            "message": f"Done. {_plural(items, 'plan item')}, "
-            f"{_plural(inserted_actions, 'action draft')}.",
+            "message": f"Done. {_plural(len(items), 'plan item')}, {_plural(actions, 'action draft')}.",
             "percent": PCT_DONE,
-            "extra": {"items": items, "actions": inserted_actions, "knowledge_document_id": doc_id},
+            "extra": {"items": len(items), "actions": actions, "knowledge_document_id": doc_id},
         }
     )
 
@@ -348,61 +342,41 @@ async def _load_repository(sb: Client, project_id: str, user_id: str, emit: Emit
     return None
 
 
-async def _replace_plan_items(
-    *,
-    sb: Client,
-    project_id: str,
-    run_id: str,
-    doc_id: str,
-    items: list[dict[str, Any]],
-    repo: Workspace | None,
-    emit: EmitFn,
-) -> tuple[int, int]:
-    """Swap last run's items for ``items``, then draft actions for each (stage 3).
-    Returns (plan items written, action drafts written)."""
-    await asyncio.to_thread(_delete_plan_items_for_doc, sb, doc_id)
-    await emit(
-        {
-            "phase": "categorize",
-            "kind": "end",
-            "message": f"{_plural(len(items), 'plan item')} drafted",
-            "percent": PCT_AFTER_CATEGORIZE,
-            "extra": {"items": len(items)},
-        }
-    )
+async def _draft_all(
+    plan_items: list[dict[str, Any]], repo: Workspace | None, emit: EmitFn
+) -> list[dict[str, Any]]:
+    """Stage 3: add related files and action drafts to each item, a few at a time.
+    Returns the items in the form ``save_plan`` takes."""
+    slots = asyncio.Semaphore(DRAFT_CONCURRENCY)
+    done = 0
 
-    written_items = 0
-    inserted_actions = 0
-    for idx, item in enumerate(items):
+    async def draft(item: dict[str, Any]) -> dict[str, Any]:
+        nonlocal done
+        async with slots:
+            refs = await code_refs.find(repo, item)
+            drafts = await action_drafter.draft_actions(item=item, code_refs=refs, emit=emit)
+        for d in drafts:
+            if d["action_type"] == "github_pr":
+                d["payload"] = code_refs.ground(d["payload"], repo, refs)
+        done += 1
         await emit(
             {
                 "phase": "draft_actions",
                 "kind": "progress",
-                "message": f"Drafting actions for: {item.get('title') or '(untitled)'}",
+                "message": f"Drafted actions for: {item['title']}",
                 "percent": PCT_AFTER_CATEGORIZE
-                + int((PCT_BEFORE_FINALIZE - PCT_AFTER_CATEGORIZE) * idx / len(items)),
-                "extra": {"index": idx, "total": len(items)},
+                + (PCT_BEFORE_FINALIZE - PCT_AFTER_CATEGORIZE) * done // len(plan_items),
+                "extra": {"index": done, "total": len(plan_items)},
             }
         )
-        refs = await code_refs.find(repo, item)
-        try:
-            plan_item_id = await asyncio.to_thread(
-                _insert_plan_item, sb, project_id, run_id, doc_id, item, refs
-            )
-        except Exception as e:  # noqa: BLE001 — one bad row shouldn't sink the run
-            log.warning("plan_items insert failed: %s", e)
-            await emit({"phase": "draft_actions", "kind": "error", "message": f"plan_items insert failed: {e}"})
-            continue
-        written_items += 1
+        return {
+            **{k: item[k] for k in ("category", "title", "description", "next_step", "confidence")},
+            "code_refs": refs,
+            "sources": [{s.column: s.id} for s in item["sources"]],
+            "actions": drafts,
+        }
 
-        drafts = await action_drafter.draft_actions(item=item, code_refs=refs, emit=emit)
-        for draft in drafts:
-            if draft["action_type"] == "github_pr":
-                draft["payload"] = code_refs.ground(draft["payload"], repo, refs)
-        inserted_actions += await asyncio.to_thread(
-            _insert_action_drafts, sb, project_id, run_id, plan_item_id, drafts
-        )
-    return written_items, inserted_actions
+    return list(await asyncio.gather(*(draft(i) for i in plan_items)))
 
 
 # ─── DB helpers (sync; always called via asyncio.to_thread) ───────────────────
@@ -459,152 +433,6 @@ def _select_recent(
         .data
         or []
     )
-
-
-def _upsert_knowledge_document(
-    sb: Client,
-    project_id: str,
-    week_start: date,
-    week_end: date,
-    doc: dict[str, Any],
-    note_ids: list[str],
-    context_ids: list[str],
-) -> str:
-    row = {
-        "project_id": project_id,
-        "week_start": week_start.isoformat(),
-        "week_end": week_end.isoformat(),
-        "status": "generating",
-        "summary": doc.get("summary") or "",
-        "themes": doc.get("themes") or [],
-        "decisions": doc.get("decisions") or [],
-        "blockers": doc.get("blockers") or [],
-        "open_questions": doc.get("open_questions") or [],
-        "source_meeting_note_ids": note_ids,
-        "source_project_context_ids": context_ids,
-    }
-    rows = (
-        sb.table("knowledge_documents")
-        .upsert(row, on_conflict="project_id,week_start")
-        .execute()
-        .data
-        or []
-    )
-    if rows:
-        return rows[0]["id"]
-    doc_id = _lookup_doc_id(sb, project_id, week_start)
-    if not doc_id:
-        raise RuntimeError("knowledge_documents upsert returned no row")
-    return doc_id
-
-
-def _insert_plan_item(
-    sb: Client,
-    project_id: str,
-    run_id: str,
-    doc_id: str,
-    item: dict[str, Any],
-    refs: list[dict[str, Any]],
-) -> str:
-    rows = (
-        sb.table("plan_items")
-        .insert(
-            {
-                "knowledge_document_id": doc_id,
-                "project_id": project_id,
-                "generation_run_id": run_id,
-                "category": item["category"],
-                "title": item["title"],
-                "description": item.get("description"),
-                "code_refs": refs,
-                "next_step": item.get("next_step"),
-                "confidence": item.get("confidence"),
-            }
-        )
-        .execute()
-        .data
-        or []
-    )
-    if not rows or not rows[0].get("id"):
-        raise RuntimeError("plan_items insert returned no id")
-    plan_item_id = str(rows[0]["id"])
-    _insert_sources(sb, project_id, plan_item_id, item.get("sources") or [])
-    return plan_item_id
-
-
-def _insert_sources(sb: Client, project_id: str, plan_item_id: str, sources: list[Source]) -> None:
-    """Link the item to the notes and documents it came from."""
-    links = [
-        {"project_id": project_id, "plan_item_id": plan_item_id,
-         "meeting_note_id": None, "project_context_id": None, s.column: s.id}
-        for s in sources
-    ]
-    if not links:
-        return
-    try:
-        sb.table("plan_item_sources").insert(links).execute()
-    except Exception as e:  # noqa: BLE001 — e.g. a note deleted meanwhile; keep the item
-        log.warning("plan_item_sources insert failed for %s: %s", plan_item_id, e)
-
-
-def _insert_action_drafts(
-    sb: Client,
-    project_id: str,
-    run_id: str,
-    plan_item_id: str,
-    drafts: list[dict[str, Any]],
-) -> int:
-    """Insert every draft with status='draft' (human approval required).
-    Returns how many were written; per-row failures are logged and skipped."""
-    written = 0
-    for draft in drafts:
-        try:
-            sb.table("generated_actions").insert(
-                {
-                    "plan_item_id": plan_item_id,
-                    "project_id": project_id,
-                    "generation_run_id": run_id,
-                    "action_type": draft["action_type"],
-                    "payload": draft["payload"],
-                    "status": "draft",
-                }
-            ).execute()
-            written += 1
-        except Exception as e:  # noqa: BLE001
-            log.warning("generated_actions insert failed: %s", e)
-    return written
-
-
-def _delete_plan_items_for_doc(sb: Client, doc_id: str) -> None:
-    """Clear the last plan, except items whose action is running or done: those
-    have a pull request (or are about to), and deleting them would lose its link.
-
-    Unstarted actions go first, in one conditional delete, so a click on Execute
-    at the same moment either claims the action (and keeps it) or finds it gone.
-    """
-    items = (
-        sb.table("plan_items").select("id").eq("knowledge_document_id", doc_id).execute().data or []
-    )
-    ids = [i["id"] for i in items]
-    if not ids:
-        return
-    sb.table("generated_actions").delete().in_("plan_item_id", ids).in_(
-        "status", ["draft", "failed"]
-    ).execute()
-    kept = (
-        sb.table("generated_actions").select("plan_item_id").in_("plan_item_id", ids).execute().data
-        or []
-    )
-    unstarted = set(ids) - {a["plan_item_id"] for a in kept}
-    if unstarted:
-        sb.table("plan_items").delete().in_("id", sorted(unstarted)).execute()
-
-
-def _set_doc_status(sb: Client, doc_id: str, status: str) -> None:
-    try:
-        sb.table("knowledge_documents").update({"status": status}).eq("id", doc_id).execute()
-    except Exception as e:  # noqa: BLE001
-        log.warning("failed to set knowledge_documents %s status=%s: %s", doc_id, status, e)
 
 
 def _lookup_doc_id(sb: Client, project_id: str, week_start: date) -> str | None:
