@@ -31,11 +31,23 @@ STATE_AUDIENCE = "github-connect"
 PAGE_SIZE = 100
 MAX_PAGES = 10
 MAX_TARBALL_BYTES = 50 * 1024 * 1024
+READ_PERMISSIONS = {"contents": "read", "metadata": "read"}
 WRITE_PERMISSIONS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
+CHECK_PERMISSIONS = {"pull_requests": "read", "checks": "read", "statuses": "read", "actions": "read",
+                     **READ_PERMISSIONS}
+MAX_LOG_BYTES = 20 * 1024 * 1024
+SKIPPED_CONCLUSIONS = ("skipped", "neutral")
+BROKEN_CONCLUSIONS = ("failure", "timed_out")
 
 
 class GitHubError(Exception):
     """A GitHub call failed. The message is safe to show to the user."""
+
+    temporary = False  # whether trying again later could help
+
+
+class GitHubUnreachable(GitHubError):
+    temporary = True
 
 
 @dataclass(frozen=True)
@@ -60,17 +72,51 @@ class TreeEntry:
 
 
 @dataclass(frozen=True)
+class Commit:
+    sha: str
+    tree_sha: str
+    message: str
+    parents: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class FileChange:
     path: str
     content: str
     mode: str = "100644"
 
 
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    url: str
+    head_sha: str
+    open: bool
+
+
+@dataclass(frozen=True)
+class FailedCheck:
+    name: str
+    output: str  # what the check itself reported, often empty
+    job_id: int | None  # set for GitHub Actions, whose log we can read
+
+
+@dataclass(frozen=True)
+class Checks:
+    """Every check on one commit, from GitHub Actions or any other service."""
+
+    pending: list[str]
+    passed: list[str]
+    skipped: list[str]  # says nothing about the change; some repos skip checks on drafts
+    failed: list[FailedCheck]
+    unclear: list[str]  # cancelled, or waiting for someone to approve the run
+
+
 async def _call(cx: httpx.AsyncClient, method: str, url: str, **kw: Any) -> httpx.Response:
     try:
         r = await cx.request(method, url, **kw)
     except httpx.HTTPError as e:
-        raise GitHubError(f"could not reach GitHub ({type(e).__name__})") from e
+        raise GitHubUnreachable(f"could not reach GitHub ({type(e).__name__})") from e
     if r.status_code >= 400:
         raise _error(r)
     return r
@@ -80,6 +126,7 @@ class GitHubStatusError(GitHubError):
     def __init__(self, status: int, message: str):
         super().__init__(f"GitHub returned {status}: {message}")
         self.status = status
+        self.temporary = status >= 500 or status == 429 or "rate limit" in message.lower()
 
 
 def _error(r: httpx.Response) -> GitHubStatusError:
@@ -226,19 +273,26 @@ class GitHubApp:
         )
 
     @asynccontextmanager
-    async def repo(self, *, installation_id: int, repo_id: int) -> AsyncIterator[Repo]:
-        """Open a session on one repository with a token limited to it."""
+    async def repo(
+        self, *, installation_id: int, repo_id: int, permissions: dict[str, str] = WRITE_PERMISSIONS
+    ) -> AsyncIterator[Repo]:
+        """Open a session on one repository with a token limited to it and to
+        ``permissions``."""
         async with self._client(self._app_jwt()) as cx:
             r = await _call(
                 cx,
                 "POST",
                 f"/app/installations/{installation_id}/access_tokens",
-                json={"repository_ids": [repo_id], "permissions": WRITE_PERMISSIONS},
+                json={"repository_ids": [repo_id], "permissions": permissions},
             )
         async with self._client(r.json()["token"]) as cx:
             # By id, so a renamed or transferred repo still resolves.
             info = (await _call(cx, "GET", f"/repositories/{repo_id}")).json()
             yield Repo(cx, info["full_name"], info["default_branch"], private=bool(info["private"]))
+
+
+def _pull_request(body: dict[str, Any]) -> PullRequest:
+    return PullRequest(body["number"], body["html_url"], body["head"]["sha"], body["state"] == "open")
 
 
 class Repo:
@@ -267,11 +321,16 @@ class Repo:
         same_person = (body.get("user") or {}).get("id") == github_user_id
         return same_person and body.get("permission") in ("admin", "write")
 
-    async def head(self) -> tuple[str, str]:
-        """(commit sha, tree sha) at the tip of the default branch."""
-        r = await _call(self._cx, "GET", f"{self._base}/commits/{quote(self.default_branch, safe='')}")
-        body = r.json()
-        return body["sha"], body["commit"]["tree"]["sha"]
+    async def commit(self, ref: str | None = None) -> Commit:
+        """A commit, by default the tip of the default branch."""
+        ref = quote(ref or self.default_branch, safe="")
+        body = (await _call(self._cx, "GET", f"{self._base}/commits/{ref}")).json()
+        return Commit(
+            sha=body["sha"],
+            tree_sha=body["commit"]["tree"]["sha"],
+            message=body["commit"]["message"],
+            parents=tuple(p["sha"] for p in body["parents"]),
+        )
 
     async def tree(self, tree_sha: str) -> dict[str, TreeEntry]:
         r = await _call(self._cx, "GET", f"{self._base}/git/trees/{tree_sha}", params={"recursive": "1"})
@@ -281,8 +340,10 @@ class Repo:
         return {e["path"]: TreeEntry(e["sha"], e["mode"]) for e in body["tree"] if e["type"] == "blob"}
 
     async def tarball(self, commit_sha: str) -> bytes:
+        return await self._download(f"{self._base}/tarball/{commit_sha}", MAX_TARBALL_BYTES, "repository")
+
+    async def _download(self, url: str, limit: int, what: str) -> bytes:
         buf = bytearray()
-        url = f"{self._base}/tarball/{commit_sha}"
         try:
             async with self._cx.stream("GET", url, follow_redirects=True) as r:
                 if r.status_code >= 400:
@@ -290,31 +351,26 @@ class Repo:
                     raise _error(r)
                 async for chunk in r.aiter_bytes():
                     buf += chunk
-                    if len(buf) > MAX_TARBALL_BYTES:
-                        raise GitHubError("this repository is too large for an automatic fix")
+                    if len(buf) > limit:
+                        raise GitHubError(f"this {what} is too large for an automatic fix")
         except httpx.HTTPError as e:
-            raise GitHubError(f"could not download the repository ({type(e).__name__})") from e
+            raise GitHubUnreachable(f"could not download the {what} ({type(e).__name__})") from e
         return bytes(buf)
 
-    async def find_pr(self, branch: str) -> str | None:
+    async def find_pr(self, branch: str) -> PullRequest | None:
         owner = self.full_name.split("/")[0]
         r = await _call(
             self._cx, "GET", f"{self._base}/pulls", params={"head": f"{owner}:{branch}", "state": "all"}
         )
         rows = r.json()
-        return rows[0]["html_url"] if rows else None
+        return _pull_request(rows[0]) if rows else None
 
-    async def open_draft_pr(
-        self,
-        *,
-        commit_sha: str,
-        tree_sha: str,
-        branch: str,
-        changes: list[FileChange],
-        title: str,
-        body: str,
-    ) -> str:
-        """Commit ``changes`` on top of ``commit_sha`` and open a draft PR."""
+    async def pr(self, number: int) -> PullRequest:
+        return _pull_request((await _call(self._cx, "GET", f"{self._base}/pulls/{number}")).json())
+
+    async def create_commit(self, *, parent: Commit, changes: list[FileChange], message: str) -> str:
+        """Commit ``changes`` on top of ``parent`` and return the new sha. It is
+        on no branch until one is pointed at it."""
         entries = []
         for c in changes:
             blob = await _call(
@@ -325,19 +381,24 @@ class Repo:
             )
             entries.append({"path": c.path, "mode": c.mode, "type": "blob", "sha": blob.json()["sha"]})
         tree = await _call(
-            self._cx, "POST", f"{self._base}/git/trees", json={"base_tree": tree_sha, "tree": entries}
+            self._cx, "POST", f"{self._base}/git/trees", json={"base_tree": parent.tree_sha, "tree": entries}
         )
         commit = await _call(
             self._cx,
             "POST",
             f"{self._base}/git/commits",
-            json={"message": title, "tree": tree.json()["sha"], "parents": [commit_sha]},
+            json={"message": message, "tree": tree.json()["sha"], "parents": [parent.sha]},
         )
-        await self._point_branch(branch, commit.json()["sha"])
+        return commit.json()["sha"]
+
+    async def open_draft_pr(self, *, branch: str, title: str, body: str) -> PullRequest:
         pr = {"title": title, "body": body, "head": branch, "base": self.default_branch}
         try:
             r = await _call(self._cx, "POST", f"{self._base}/pulls", json={**pr, "draft": True})
         except GitHubStatusError as e:
+            if e.status == 422 and "already exists" in str(e).lower():
+                if existing := await self.find_pr(branch):
+                    return existing
             # Private repos on free plans have no drafts. A normal PR still
             # needs a person to merge it.
             if e.status != 422 or "draft" not in str(e).lower():
@@ -345,9 +406,9 @@ class Repo:
             r = await _call(
                 self._cx, "POST", f"{self._base}/pulls", json={**pr, "title": f"[Draft] {title}"}
             )
-        return r.json()["html_url"]
+        return _pull_request(r.json())
 
-    async def _point_branch(self, branch: str, sha: str) -> None:
+    async def create_branch(self, branch: str, sha: str) -> None:
         try:
             await _call(
                 self._cx,
@@ -360,12 +421,67 @@ class Repo:
                 raise
             # Left by an earlier attempt at this same action that died before
             # its PR was opened (branch names contain the action id).
-            await _call(
-                self._cx,
-                "PATCH",
-                f"{self._base}/git/refs/heads/{branch}",
-                json={"sha": sha, "force": True},
-            )
+            await self._move_branch(branch, sha, force=True)
+
+    async def advance_branch(self, branch: str, sha: str) -> bool:
+        """Move a branch forward. False if someone else pushed to it meanwhile."""
+        try:
+            await self._move_branch(branch, sha, force=False)
+        except GitHubStatusError as e:
+            if e.status == 422:
+                return False
+            raise
+        return True
+
+    async def _move_branch(self, branch: str, sha: str, *, force: bool) -> None:
+        await _call(
+            self._cx, "PATCH", f"{self._base}/git/refs/heads/{branch}", json={"sha": sha, "force": force}
+        )
+
+    # ── checks ──
+    async def checks(self, sha: str) -> Checks:
+        """Check runs and commit statuses: services use either."""
+        commit = f"{self._base}/commits/{sha}"
+        runs = await _pages(self._cx, f"{commit}/check-runs", "check_runs")
+        suites = await _pages(self._cx, f"{commit}/check-suites", "check_suites")
+        statuses = (await _call(self._cx, "GET", f"{commit}/status", params={"per_page": PAGE_SIZE})).json()
+        # A workflow's later jobs get their runs late, so an unfinished suite
+        # counts as pending. Suites with no runs belong to installed apps that
+        # don't check this repository, and stay "queued" forever.
+        pending = [(s.get("app") or {}).get("name") or "a check" for s in suites
+                   if s["latest_check_runs_count"] and s["status"] != "completed"]
+        passed, skipped, failed, unclear = [], [], [], []
+        for run in runs:
+            if run["status"] != "completed":
+                pending.append(run["name"])
+            elif run["conclusion"] == "success":
+                passed.append(run["name"])
+            elif run["conclusion"] in SKIPPED_CONCLUSIONS:
+                skipped.append(run["name"])
+            elif run["conclusion"] in BROKEN_CONCLUSIONS:
+                out = run.get("output") or {}
+                text = "\n".join(str(out[k]) for k in ("title", "summary", "text") if out.get(k))
+                is_action = (run.get("app") or {}).get("slug") == "github-actions"
+                failed.append(FailedCheck(run["name"], text, run["id"] if is_action else None))
+            else:
+                unclear.append(run["name"])
+        for status in statuses["statuses"]:
+            if status["state"] == "pending":
+                pending.append(status["context"])
+            elif status["state"] == "success":
+                passed.append(status["context"])
+            else:
+                failed.append(FailedCheck(status["context"], status.get("description") or "", None))
+        return Checks(pending, passed, skipped, failed, unclear)
+
+    async def job_log(self, job_id: int) -> str:
+        """The log of one GitHub Actions job."""
+        data = await self._download(f"{self._base}/actions/jobs/{job_id}/logs", MAX_LOG_BYTES, "log")
+        return data.decode("utf-8", errors="replace")
+
+    async def diff(self, base_sha: str, head_sha: str) -> list[dict[str, Any]]:
+        r = await _call(self._cx, "GET", f"{self._base}/compare/{base_sha}...{head_sha}")
+        return [{"path": f["filename"], "patch": f.get("patch", "")} for f in r.json().get("files") or []]
 
 
 def get_github_app() -> GitHubApp | None:

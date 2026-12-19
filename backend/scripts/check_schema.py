@@ -84,6 +84,15 @@ EXPECTED: dict[str, set[str]] = {
         "id", "plan_item_id", "project_id", "generation_run_id",
         "action_type", "payload", "status", "external_url", "created_at",
         "claimed_at", "error", "progress", "executed_by",
+        "ci_status", "ci_summary", "changed_files",
+    },
+    "plan_item_sources": {
+        "id", "project_id", "plan_item_id", "meeting_note_id", "project_context_id",
+    },
+    "fix_jobs": {
+        "id", "action_id", "user_id", "status", "stage", "run_at", "lease", "lease_until",
+        "crashes", "cost_usd", "branch", "pr_number", "base_sha", "head_sha", "pushed_at",
+        "repairs", "created_at", "finished_at",
     },
     "project_members": {"project_id", "user_id", "role", "created_at"},
     "github_accounts": {"user_id", "github_user_id", "login", "connected_at"},

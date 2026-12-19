@@ -15,6 +15,8 @@ from uuid import uuid4
 import pytest
 from supabase_auth.errors import AuthInvalidJwtError
 
+from tests import fake_queue
+
 # Settings are read (and lru_cached) on first use; set required vars up front.
 os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SERVICE_ROLE_KEY", "test-service-role")
@@ -186,6 +188,7 @@ def one_active_run_per_window(table: str, row: dict, existing: list[dict]) -> No
 def sb() -> FakeSupabase:
     fake = FakeSupabase()
     fake.insert_checks.append(one_active_run_per_window)
+    fake_queue.install(fake)
     fake.tables["projects"] = [{"id": "p1", "name": "P1"}]
     fake.tables["project_members"] = [{"project_id": "p1", "user_id": "u1"}]
     return fake

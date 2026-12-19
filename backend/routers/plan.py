@@ -45,7 +45,10 @@ from services import (
     runs,
     synthesizer,
 )
+from services.github_app import GitHubError, get_github_app
 from services.llm import EmitFn
+from services.sources import Source, label_sources
+from services.workspace import Workspace
 
 router = APIRouter(prefix="/plan", tags=["plan"])
 log = logging.getLogger(__name__)
@@ -104,7 +107,7 @@ async def generate_plan(
     user: User = Depends(get_current_user),
     sb: Client = Depends(get_supabase),
 ) -> GenerateResponse:
-    project = await asyncio.to_thread(access.require_project, sb, user, body.projectId)
+    await asyncio.to_thread(access.require_project, sb, user, body.projectId)
 
     week_start, week_end = current_iso_week_bounds()
 
@@ -160,7 +163,6 @@ async def generate_plan(
         run_id=run_id,
         week_start=week_start,
         week_end=week_end,
-        hyperspell_user_id=project.get("hyperspell_user_id"),
     )
     return GenerateResponse(
         runId=run_id,
@@ -176,7 +178,6 @@ async def _run_pipeline_safe(
     run_id: str,
     week_start: date,
     week_end: date,
-    hyperspell_user_id: str | None,
 ) -> None:
     """Top-level wrapper that always finalizes the run row, even on crash."""
     # get_supabase() is lru_cached, so this is the same client the request used.
@@ -194,7 +195,6 @@ async def _run_pipeline_safe(
                 run_id=run_id,
                 week_start=week_start,
                 week_end=week_end,
-                hyperspell_user_id=hyperspell_user_id,
                 emit=emit,
             ),
             timeout=runs.MAX_RUN_DURATION.total_seconds(),
@@ -217,7 +217,6 @@ async def _run_pipeline(
     run_id: str,
     week_start: date,
     week_end: date,
-    hyperspell_user_id: str | None,
     emit: EmitFn,
 ) -> None:
     cutoff = (datetime.now(UTC) - timedelta(days=LOOKBACK_DAYS)).isoformat()
@@ -283,7 +282,11 @@ async def _run_pipeline(
             "percent": PCT_AFTER_SYNTH,
         }
     )
-    plan_items = await categorizer.categorize(doc, emit=emit)
+    sources = label_sources(
+        notes, context, shown={*synthesis.note_ids, *synthesis.context_ids}
+    )
+    plan_items = await categorizer.categorize(doc, sources, emit=emit)
+    repo = await _load_repository(sb, project_id, emit)
 
     # Both LLM stages succeeded. Only now overwrite this week's document, so a
     # re-run that fails above leaves the last good document and plan untouched.
@@ -304,7 +307,7 @@ async def _run_pipeline(
             run_id=run_id,
             doc_id=doc_id,
             items=plan_items,
-            hyperspell_user_id=hyperspell_user_id,
+            repo=repo,
             emit=emit,
         )
     except Exception:
@@ -326,6 +329,21 @@ async def _run_pipeline(
     )
 
 
+async def _load_repository(sb: Client, project_id: str, emit: EmitFn) -> Workspace | None:
+    """The linked repository, for file suggestions. The plan is still useful
+    without them, so a failure is reported and skipped."""
+    try:
+        return await code_refs.load(sb, get_github_app(), project_id)
+    except GitHubError as e:
+        log.warning("project %s: no file suggestions: %s", project_id, e)
+        reason = str(e)
+    except Exception:
+        log.exception("project %s: no file suggestions", project_id)
+        reason = "the repository couldn't be read"
+    await emit({"phase": "draft_actions", "kind": "info", "message": f"No file suggestions: {reason}"})
+    return None
+
+
 async def _replace_plan_items(
     *,
     sb: Client,
@@ -333,7 +351,7 @@ async def _replace_plan_items(
     run_id: str,
     doc_id: str,
     items: list[dict[str, Any]],
-    hyperspell_user_id: str | None,
+    repo: Workspace | None,
     emit: EmitFn,
 ) -> tuple[int, int]:
     """Swap last run's items for ``items``, then draft actions for each (stage 3).
@@ -362,9 +380,7 @@ async def _replace_plan_items(
                 "extra": {"index": idx, "total": len(items)},
             }
         )
-        refs = await code_refs.get_code_refs(
-            query=item.get("code_query", ""), hyperspell_user_id=hyperspell_user_id
-        )
+        refs = await code_refs.find(repo, item)
         try:
             plan_item_id = await asyncio.to_thread(
                 _insert_plan_item, sb, project_id, run_id, doc_id, item, refs
@@ -376,6 +392,9 @@ async def _replace_plan_items(
         written_items += 1
 
         drafts = await action_drafter.draft_actions(item=item, code_refs=refs, emit=emit)
+        for draft in drafts:
+            if draft["action_type"] == "github_pr":
+                draft["payload"] = code_refs.ground(draft["payload"], repo, refs)
         inserted_actions += await asyncio.to_thread(
             _insert_action_drafts, sb, project_id, run_id, plan_item_id, drafts
         )
@@ -493,7 +512,6 @@ def _insert_plan_item(
                 "category": item["category"],
                 "title": item["title"],
                 "description": item.get("description"),
-                "source_refs": item.get("source_refs") or [],
                 "code_refs": refs,
                 "next_step": item.get("next_step"),
                 "confidence": item.get("confidence"),
@@ -505,7 +523,24 @@ def _insert_plan_item(
     )
     if not rows or not rows[0].get("id"):
         raise RuntimeError("plan_items insert returned no id")
-    return str(rows[0]["id"])
+    plan_item_id = str(rows[0]["id"])
+    _insert_sources(sb, project_id, plan_item_id, item.get("sources") or [])
+    return plan_item_id
+
+
+def _insert_sources(sb: Client, project_id: str, plan_item_id: str, sources: list[Source]) -> None:
+    """Link the item to the notes and documents it came from."""
+    links = [
+        {"project_id": project_id, "plan_item_id": plan_item_id,
+         "meeting_note_id": None, "project_context_id": None, s.column: s.id}
+        for s in sources
+    ]
+    if not links:
+        return
+    try:
+        sb.table("plan_item_sources").insert(links).execute()
+    except Exception as e:  # noqa: BLE001 — e.g. a note deleted meanwhile; keep the item
+        log.warning("plan_item_sources insert failed for %s: %s", plan_item_id, e)
 
 
 def _insert_action_drafts(

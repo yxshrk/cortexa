@@ -23,7 +23,7 @@ Two projects:
 
 | Project | UUID | Why |
 |---|---|---|
-| **Cortex Web** | `11111111-…` | The rich one. Every table populated. Three demo signals (Safari login, CSV export v2, rate-limit middleware) baked into Slack/Drive/Notion/Gmail and meeting notes — these are the same three signals keyed in `backend/fixtures/seed_code_refs.json`, so the `code_refs` on `plan_items` line up with the Hyperspell-GitHub-fallback path. |
+| **Cortex Web** | `11111111-…` | The rich one. Every table populated. Three demo signals (Safari login, CSV export v2, rate-limit middleware) baked into Slack/Drive/Notion/Gmail and meeting notes. |
 | **Telemetry Pipeline** | `22222222-…` | A sparse second project (one meeting, one note, two `project_context` rows). It's there so the `/projects` landing page has a list — not for demoing the pipeline. |
 
 ## The storyline (Cortex Web)
@@ -41,7 +41,7 @@ The seeded data shows:
 - **6 meetings** with 25 transcript chunks and 18 structured notes capturing decisions, action items, and blockers across the week.
 - **18 `project_context` rows** spread across slack/drive/notion/gmail: bug reports, design specs, RFCs, customer escalations, vendor alerts, stale-PR bot pings.
 - **1 `knowledge_document`** (week of 2026-05-04) with 5 themes, 6 decisions, 3 blockers, 4 open questions, and full traceability arrays back to the source meeting notes and context rows.
-- **3 `plan_items`** — one per category (`bug_fix` / `new_feature` / `maintenance`) — each with `code_refs` matching `backend/fixtures/seed_code_refs.json`.
+- **3 `plan_items`** — one per category (`bug_fix` / `new_feature` / `maintenance`) — each with made-up `code_refs`.
 - **9 `generated_actions`** — Linear ticket + GitHub PR + Devin handoff for each plan item (3 × 3). The Safari Linear ticket is `status="executed"` with a real-looking `external_url`; the rest are `status="draft"`.
 - **1 `generation_run`** (`status="ready"`) so the Knowledge Doc tab's header pill renders correctly.
 
@@ -64,7 +64,7 @@ The seeded data shows:
 
 - **UUIDs are hand-picked and stable** (e.g. `aaaa0001-0001-…` for meetings, `nnnn…` for notes, `cccc…` for context, `kkkk…` for knowledge docs, `pppp…` for plan items, `gggg…` for generated actions, `rrrr…` for generation runs). This makes cross-table FKs readable and re-runs idempotent.
 - **`embedding vector(1536)` columns are `null`** in every seed row. Inlining 1536-float arrays for ~40 rows would bloat these files for no demo benefit. The backend's `/ingest/hyperspell` and `/context/query` flows backfill embeddings on the fly, and the frontend's `✓ embedded` badge will light up on rows the backend has touched. If you specifically want some rows to look "embedded" before the backend runs, swap in any 1536-element array of small floats — Supabase pgvector accepts JSON arrays directly.
-- **The 3 `plan_items` correspond exactly to the 3 keys in `backend/fixtures/seed_code_refs.json`** (`Safari login`, `CSV export`, `rate-limit middleware`). This means the Hyperspell-GitHub-unavailable fallback path returns the same `code_refs` the seed already shows, so a live `/plan/generate` run won't contradict what the seed says.
+- **The `code_refs` on the 3 `plan_items` are fiction.** A live `/plan/generate` run suggests files from the project's linked repository, or none if no repository is linked.
 - **`generation_runs.status = 'ready'`** so the header status pill on the Knowledge Doc tab settles to "ready" instead of spinning.
 - **`generated_actions[0]` is `executed`** with a fake Linear URL, so the Actions tab shows at least one card in the executed state — useful for a demo that wants to show before/after on action execution.
 

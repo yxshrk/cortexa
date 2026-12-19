@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -11,7 +12,9 @@ from fastapi.testclient import TestClient
 from dependencies import get_supabase
 from routers import plan
 from services import categorizer, llm, runs, synthesizer
+from tests import fakes
 from tests.conftest import AUTH
+from tests.fakes import FakeGitHub
 
 
 # ─── pure helpers ─────────────────────────────────────────────────────────────
@@ -123,8 +126,10 @@ def _fake_llm(fail_stage: str | None = None):
                     "open_questions": []}
         if tool_name == categorizer.TOOL_NAME:
             return {"items": [{"category": "bug_fix", "title": "Safari login", "description": "d",
-                               "next_step": "n", "confidence": 0.9, "code_query": "Safari login"}]}
-        return {"linear": {"title": "Fix Safari login"}, "devin": {"task": "Fix it"}}
+                               "next_step": "n", "confidence": 0.9, "code_query": "Safari login",
+                               "sources": ["D1", "N1", "N9", "D1"]}]}
+        return {"linear": {"title": "Fix Safari login"}, "devin": {"task": "Fix it"},
+                "github_pr": {"title": "Fix it", "files_to_touch": ["login.py", "src/made-up.ts"]}}
 
     return call_with_tool
 
@@ -139,7 +144,6 @@ def _run(sb, monkeypatch, fail_stage=None):
     asyncio.run(
         plan._run_pipeline_safe(
             project_id="p1", run_id="r1", week_start=monday, week_end=sunday,
-            hyperspell_user_id=None,
         )
     )
     return next(r for r in sb.tables["generation_runs"] if r["id"] == "r1")
@@ -150,10 +154,10 @@ def test_pipeline_writes_drafts_that_need_approval(sb, monkeypatch):
     assert run["status"] == "ready"
     assert [i["title"] for i in sb.tables["plan_items"]] == ["Safari login"]
     actions = sb.tables["generated_actions"]
-    assert {a["action_type"] for a in actions} == {"linear_ticket", "devin_handoff"}
+    assert {a["action_type"] for a in actions} == {"linear_ticket", "devin_handoff", "github_pr"}
     assert all(a["status"] == "draft" for a in actions)
     assert sb.tables["knowledge_documents"][0]["status"] == "ready"
-    assert run["progress"][-1]["message"].startswith("Done. 1 plan item, 2 action drafts")
+    assert run["progress"][-1]["message"].startswith("Done. 1 plan item, 3 action drafts")
 
 
 def test_failed_synthesis_ends_in_error_not_ready(sb, monkeypatch):
@@ -201,7 +205,6 @@ def test_hung_pipeline_is_stopped_and_marked_error(sb, monkeypatch):
     asyncio.run(
         plan._run_pipeline_safe(
             project_id="p1", run_id="r1", week_start=monday, week_end=sunday,
-            hyperspell_user_id=None,
         )
     )
     run = sb.tables["generation_runs"][0]
@@ -219,3 +222,41 @@ def test_regenerating_keeps_items_with_a_running_or_finished_action(sb):
     plan._delete_plan_items_for_doc(sb, "d1")
     assert [i["id"] for i in sb.tables["plan_items"]] == ["a", "b"]
     assert [a["id"] for a in sb.tables["generated_actions"]] == ["1", "3"]
+
+
+# ─── where an item came from, and which files it is about ─────────────────────
+def github_payload(sb):
+    return next(a for a in sb.tables["generated_actions"] if a["action_type"] == "github_pr")["payload"]
+
+
+def test_items_are_linked_to_the_conversations_they_came_from(sb, monkeypatch):
+    now = runs.now_iso()
+    sb.tables["meeting_notes"] = [{"id": "n1", "project_id": "p1", "type": "blocker", "text": "Safari loops", "ts": now}]
+    sb.tables["project_context"] = [{"id": "c1", "project_id": "p1", "source": "slack", "title": "bugs", "ts": now}]
+    _run(sb, monkeypatch)
+    item = sb.tables["plan_items"][0]["id"]
+    links = [(x["plan_item_id"], x["meeting_note_id"], x["project_context_id"]) for x in sb.tables["plan_item_sources"]]
+    assert links == [(item, None, "c1"), (item, "n1", None)]  # invented and repeated labels are dropped
+
+
+def test_file_suggestions_come_from_the_linked_repository(sb, monkeypatch):
+    gh = FakeGitHub({"app/login.py": "def login():\n    pass  # secret sauce\n", "app/other.py": "x = 1\n"})
+    monkeypatch.setattr(plan, "get_github_app", gh.app)
+    sb.tables["project_repositories"] = [{"project_id": "p1", "installation_id": 7, "repo_id": 42}]
+    _run(sb, monkeypatch)
+    assert sb.tables["plan_items"][0]["code_refs"] == [{"path": "app/login.py", "lines": "1-2", "symbol": "login"}]
+    assert github_payload(sb)["files_to_touch"] == ["app/login.py"]  # the invented path is gone
+    assert gh.token_request["permissions"] == {"contents": "read", "metadata": "read"}
+
+
+@pytest.mark.parametrize("problem", ["down", "truncated"])
+def test_plan_survives_an_unreadable_repository(sb, monkeypatch, problem):
+    gh = FakeGitHub({})
+    gh.down = problem == "down"
+    if problem == "truncated":
+        monkeypatch.setattr(fakes, "make_tarball", lambda _files: gzip.compress(b"x" * 9000)[:30])
+    monkeypatch.setattr(plan, "get_github_app", gh.app)
+    sb.tables["project_repositories"] = [{"project_id": "p1", "installation_id": 7, "repo_id": 42}]
+    run = _run(sb, monkeypatch)
+    assert run["status"] == "ready" and any("No file suggestions" in e["message"] for e in run["progress"])
+    assert github_payload(sb)["files_to_touch"] == []

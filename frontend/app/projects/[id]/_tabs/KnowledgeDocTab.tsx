@@ -32,7 +32,7 @@ type PlanItem = {
   title: string;
   description: string | null;
   source_refs: unknown[] | null;
-  code_refs: { path?: string; lines?: string; snippet?: string; ref_url?: string }[] | null;
+  code_refs: { path?: string; lines?: string; symbol?: string }[] | null;
   next_step: string | null;
   confidence: number | null;
   generated_at: string;
@@ -525,6 +525,7 @@ function CategorySection({
                     <li key={i} className="break-all">
                       {ref.path}
                       {ref.lines && <span className="opacity-70">:{ref.lines}</span>}
+                      {ref.symbol && <span className="opacity-70"> {ref.symbol}</span>}
                     </li>
                   ))}
                 </ul>

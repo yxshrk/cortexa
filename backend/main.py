@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+import worker
 from dependencies import get_supabase
 from routers import (
     actions,
@@ -27,6 +28,7 @@ from routers import (
     search,
 )
 from services import runs
+from services.github_app import get_github_app
 from settings import get_settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -55,7 +57,14 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         )
     except Exception as e:  # noqa: BLE001 — never block startup on housekeeping
         log.warning("startup reap of stale generation_runs failed: %s", e)
+    github_app = get_github_app()
+    fixes = None
+    if settings.run_worker_in_api and github_app:
+        fixes = asyncio.create_task(worker.run(get_supabase(), github_app))
     yield
+    if fixes:  # puts its jobs back in the queue
+        fixes.cancel()
+        await asyncio.gather(fixes, return_exceptions=True)
 
 
 app = FastAPI(title="Cortexa API", version="0.2.0", lifespan=lifespan)

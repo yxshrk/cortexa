@@ -1,103 +1,16 @@
-"""Applies every migration to a real Postgres and checks who can see what.
-
-    DATABASE_URL=postgresql://postgres@localhost:5432/postgres \
-        pytest supabase/tests
-
-Needs a superuser on a server with pgvector. Runs in a database it creates and
-drops, so nothing in DATABASE_URL's own database is touched. Skipped when
-DATABASE_URL is unset.
-"""
+"""Who can see and do what, on a real Postgres (see conftest.py)."""
 from __future__ import annotations
 
-import os
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 psycopg = pytest.importorskip("psycopg")
-URL = os.environ.get("DATABASE_URL")
-pytestmark = pytest.mark.skipif(not URL, reason="DATABASE_URL not set")
-SUPABASE = Path(__file__).resolve().parent.parent
-
-# The parts of a Supabase project the migrations rely on.
-SUPABASE_STUB = """
-do $$ begin create role anon;          exception when duplicate_object then null; end $$;
-do $$ begin create role authenticated; exception when duplicate_object then null; end $$;
-do $$ begin create role service_role bypassrls; exception when duplicate_object then null; end $$;
-create schema if not exists auth;
-create schema if not exists extensions;
-grant usage on schema auth, public to anon, authenticated, service_role;
-create table if not exists auth.users (id uuid primary key);
-create or replace function auth.uid() returns uuid language sql stable
-  as $f$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $f$;
-drop publication if exists supabase_realtime;
-create publication supabase_realtime;
-"""
 
 READABLE = ["projects", "meetings", "meeting_notes", "meeting_transcript_chunks", "project_context",
-            "knowledge_documents", "plan_items", "generated_actions", "generation_runs"]
-BACKEND_ONLY = ["github_accounts", "github_repo_grants", "project_repositories"]
-
-
-@pytest.fixture(scope="module")
-def db():
-    name = f"cortexa_test_{uuid4().hex}"
-    with psycopg.connect(URL, autocommit=True) as admin:
-        admin.execute(f"create database {name}")
-        try:
-            yield from _migrated(name)
-        finally:
-            admin.execute(f"drop database {name} with (force)")
-
-
-def _migrated(name):
-    with psycopg.connect(URL, dbname=name, autocommit=True) as conn:
-        conn.execute(SUPABASE_STUB)
-        conn.execute((SUPABASE / "migration_to_v2.sql").read_text())
-        migrations = sorted((SUPABASE / "migrations").glob("*.sql"))
-        for path in migrations:
-            conn.execute(path.read_text())
-        for path in migrations[-2:]:  # the new ones must be safe to re-run
-            conn.execute(path.read_text())
-        yield conn
-
-
-class World:
-    """Two users with one fully populated project each."""
-
-    def __init__(self, db):
-        self.db = db
-        self.alice, self.bob = uuid4(), uuid4()
-        for user in (self.alice, self.bob):
-            db.execute("insert into auth.users values (%s)", [user])
-        self.a, self.a_meeting = self._project(self.alice)
-        self.b, self.b_meeting = self._project(self.bob)
-
-    def _project(self, owner):
-        db = self.db
-        pid = db.execute("select id from create_project('p', %s)", [owner]).fetchone()[0]
-        mid = db.execute("insert into meetings (project_id) values (%s) returning id", [pid]).fetchone()[0]
-        db.execute("insert into meeting_notes (project_id, meeting_id, type, text) values (%s,%s,'fyi','x')", [pid, mid])
-        db.execute("insert into meeting_transcript_chunks (meeting_id, text) values (%s,'x')", [mid])
-        db.execute("insert into project_context (project_id, source) values (%s,'slack')", [pid])
-        db.execute("insert into knowledge_documents (project_id, week_start, week_end) values (%s,now(),now())", [pid])
-        db.execute("insert into plan_items (project_id, category, title) values (%s,'bug_fix','x')", [pid])
-        db.execute("insert into generated_actions (project_id, action_type) values (%s,'github_pr')", [pid])
-        db.execute("insert into generation_runs (project_id, week_start) values (%s,now())", [pid])
-        return pid, mid
-
-    def run(self, role, user, sql, params=()):
-        with self.db.transaction():
-            self.db.execute("select set_config('request.jwt.claim.sub', %s, true)", [str(user or "")])
-            self.db.execute(f"set local role {role}")
-            cur = self.db.execute(sql, params)
-            return cur.fetchall() if cur.description else None
-
-
-@pytest.fixture(scope="module")
-def world(db):
-    return World(db)
+            "knowledge_documents", "plan_items", "generated_actions", "generation_runs",
+            "plan_item_sources"]
+BACKEND_ONLY = ["github_accounts", "github_repo_grants", "project_repositories", "fix_jobs"]
 
 
 @pytest.mark.parametrize("table", READABLE)
@@ -139,6 +52,10 @@ def test_member_can_add_notes_to_their_meeting_only(world):
     "insert into project_members (project_id, user_id) select id, auth.uid() from projects",
     "select * from create_project('mine', auth.uid())",
     "select * from search_context(gen_random_uuid(), null, 1)",
+    "select enqueue_fix(gen_random_uuid(), auth.uid(), 2, 1, 1)",
+    "select * from claim_fix_job(60, 2)",
+    "select save_fix_job(gen_random_uuid(), gen_random_uuid(), 60)",
+    "insert into plan_item_sources (project_id, plan_item_id) select project_id, id from plan_items",
 ])
 def test_browser_cannot_do_backend_only_things(world, sql):
     with pytest.raises(psycopg.errors.InsufficientPrivilege):

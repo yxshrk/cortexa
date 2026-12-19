@@ -25,7 +25,7 @@ SYSTEM = """You draft three candidate next-step actions for a single plan item: 
 - github_pr: assume the engineer is the assignee. body is in markdown with a checklist of files to touch.
 - devin_handoff: assume an autonomous coding agent. task is precise and prescriptive; acceptance_criteria are testable.
 
-Use the provided code_refs to ground file paths when relevant. Don't invent paths that aren't in code_refs unless absolutely necessary."""
+code_refs are the files in the team's repository that this is probably about, found by a search that can be wrong. Use the ones that fit. Never name a file that isn't in code_refs; leave the list empty instead."""
 
 TOOL_NAME = "emit_action_drafts"
 
@@ -78,7 +78,7 @@ TOOL_SCHEMA: dict[str, Any] = {
 
 def _format_inputs(item: dict[str, Any], code_refs: list[dict[str, Any]]) -> str:
     refs = "\n".join(
-        f"- {r.get('path')} ({r.get('lines','')}): {(r.get('snippet') or '').strip()[:240]}"
+        f"- {r.get('path')}" + (f" ({r['symbol']}, lines {r['lines']})" if r.get("symbol") else "")
         for r in code_refs[:6]
     ) or "(none)"
     return (

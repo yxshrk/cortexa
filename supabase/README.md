@@ -17,7 +17,9 @@ This directory contains the Project Brain Supabase schema.
   - `20261130120300_generated_actions_claimed_at.sql`: claim timestamp so abandoned executions can be released (required by the backend)
   - `20261218090000_project_members_and_rls.sql`: project membership; members read their own projects, anon reads nothing
   - `20261218090100_github_integration.sql`: GitHub accounts, repo grants and links; `error`, `progress` and `executed_by` on actions
-- `tests/`: applies all of the above to a real Postgres and checks who can see what
+  - `20261219090000_fix_jobs.sql`: the queue of code fixes and its functions; check results on actions
+  - `20261219090100_plan_item_sources.sql`: which notes and documents a plan item came from
+- `tests/`: applies all of the above to a real Postgres and checks who can see what, and that the fix queue holds up under concurrency and crashes
 
 The HNSW rewrite needs **pgvector 0.8+** (iterative index scans keep the per-project filter from starving results). On older pgvector it leaves the exact-scan function in place and raises a notice; upgrade the extension and re-run it.
 

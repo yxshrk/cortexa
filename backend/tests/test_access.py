@@ -78,7 +78,7 @@ def test_no_project_route_is_missing_from_the_list_below():
 def test_outsiders_cannot_reach_a_project(client, sb, method, path, kw):
     sb.tables["project_context"] = [{"id": "d1", "project_id": "p1"}]
     sb.tables["meetings"] = [{"id": "m1", "project_id": "p1", "status": "live"}]
-    before = {name: [dict(r) for r in rows] for name, rows in sb.tables.items()}
+    before = {name: [dict(r) for r in rows] for name, rows in sb.tables.items() if rows}
     assert client.request(method, path, headers=OUTSIDER, **kw).status_code == 404
     assert {k: v for k, v in sb.tables.items() if v} == before
 

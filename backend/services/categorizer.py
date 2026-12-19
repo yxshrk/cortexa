@@ -6,7 +6,7 @@ Categories are constrained to ``plan_item_category`` enum:
   - maintenance — refactor, infra, follow-up, cleanup
 
 Each item also carries a short ``code_query`` string the pipeline hands to
-``services.code_refs.get_code_refs`` to pull related code snippets.
+``services.code_refs`` to find the files it is probably about.
 
 The tool schema constrains the *shape* of the model's output; ``clean_items``
 then validates the *meaning* (category whitelist that mirrors the Postgres
@@ -20,6 +20,7 @@ import logging
 from typing import Any
 
 from services import llm
+from services.sources import Source
 
 log = logging.getLogger(__name__)
 
@@ -30,7 +31,8 @@ Rules:
 - Items must be specific enough that an engineer can pick one up: name the feature, the bug, or the system.
 - Cap at 8 items total; favor higher-confidence items over filler.
 - 'next_step' should be the single most useful next move (≤ 1 sentence).
-- 'code_query' is a search string used to look up relevant code (≤ 8 words). Keep it specific."""
+- 'code_query' is a search string used to look up relevant code (≤ 8 words). Keep it specific.
+- 'sources' lists the labels (like N3 or D1) of the notes and documents this item comes from, most relevant first, at most 4. Only cite ones that are really about this item; an empty list is fine."""
 
 TOOL_NAME = "emit_plan_items"
 
@@ -51,13 +53,13 @@ ITEM_SCHEMA: dict[str, Any] = {
             "type": "string",
             "description": "Search query to find related code (≤ 8 words).",
         },
-        "source_refs": {
+        "sources": {
             "type": "array",
-            "description": "Free-form references back to the inputs (themes, doc titles, note IDs). Optional.",
+            "description": "Labels of the notes and documents this item comes from.",
             "items": {"type": "string"},
         },
     },
-    "required": ["category", "title", "description", "next_step", "confidence", "code_query"],
+    "required": ["category", "title", "description", "next_step", "confidence", "code_query", "sources"],
 }
 
 TOOL_SCHEMA: dict[str, Any] = {
@@ -74,7 +76,7 @@ TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
-def _format_doc(doc: dict[str, Any]) -> str:
+def _format_doc(doc: dict[str, Any], sources: list[Source]) -> str:
     def _bul(label: str, items: list[Any]) -> str:
         if not items:
             return f"{label}: (none)"
@@ -89,42 +91,46 @@ def _format_doc(doc: dict[str, Any]) -> str:
             _bul("DECISIONS", doc.get("decisions") or []),
             _bul("BLOCKERS", doc.get("blockers") or []),
             _bul("OPEN QUESTIONS", doc.get("open_questions") or []),
+            "SOURCES:\n" + ("\n".join(f"  {s.label} {s.text}" for s in sources) or "  (none)"),
         ]
     )
 
 
 CATEGORIES = ("bug_fix", "new_feature", "maintenance")  # == plan_item_category enum
 MAX_ITEMS = 8
+MAX_SOURCES = 4
 
 
 async def categorize(
-    doc: dict[str, Any], *, emit: llm.EmitFn | None = None
+    doc: dict[str, Any], sources: list[Source], *, emit: llm.EmitFn | None = None
 ) -> list[dict[str, Any]]:
     """Return validated partial ``plan_items`` rows. Raises on LLM failure.
 
-    Caller fills knowledge_document_id, project_id, generation_run_id, code_refs.
+    Caller fills knowledge_document_id, project_id, generation_run_id and
+    code_refs, and stores each item's ``sources`` as plan_item_sources rows.
     """
     out = await llm.call_with_tool(
         system=SYSTEM,
-        user=_format_doc(doc),
+        user=_format_doc(doc, sources),
         tool_name=TOOL_NAME,
         tool_description="Emit a list of concrete, categorized plan items.",
         tool_schema=TOOL_SCHEMA,
         emit=emit,
         emit_phase="categorize",
     )
-    return clean_items(out.get("items"))
+    return clean_items(out.get("items"), sources)
 
 
-def clean_items(raw_items: Any) -> list[dict[str, Any]]:
+def clean_items(raw_items: Any, sources: list[Source] = ()) -> list[dict[str, Any]]:
     """Drop items the database would reject or that carry no usable content."""
     if not isinstance(raw_items, list):
         return []
+    by_label = {s.label: s for s in sources}
     cleaned: list[dict[str, Any]] = []
     for it in raw_items:
         if not isinstance(it, dict) or it.get("category") not in CATEGORIES:
             continue
-        refs = it.get("source_refs")
+        cited = it.get("sources") if isinstance(it.get("sources"), list) else []
         cleaned.append(
             {
                 "category": it["category"],
@@ -133,7 +139,7 @@ def clean_items(raw_items: Any) -> list[dict[str, Any]]:
                 "next_step": str(it.get("next_step") or "").strip(),
                 "confidence": _coerce_confidence(it.get("confidence")),
                 "code_query": str(it.get("code_query") or "").strip(),
-                "source_refs": [str(r) for r in refs] if isinstance(refs, list) else [],
+                "sources": [by_label[c] for c in dict.fromkeys(map(str, cited)) if c in by_label][:MAX_SOURCES],
             }
         )
     return cleaned[:MAX_ITEMS]

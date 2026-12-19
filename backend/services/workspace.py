@@ -9,8 +9,13 @@ from __future__ import annotations
 import hashlib
 import io
 import tarfile
+import zlib
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import PurePosixPath
+from types import MappingProxyType
 
+from services.code_graph import CodeGraph, FileFacts, syntax_error
 from services.github_app import FileChange, GitHubError, TreeEntry
 
 MAX_FILE_BYTES = 1_000_000
@@ -42,6 +47,15 @@ class WorkspaceError(Exception):
     """A tool call that can't be done. The message goes back to the model."""
 
 
+@dataclass(frozen=True)
+class Problem:
+    """Something wrong with an edit. ``certain`` is False where the check itself
+    could be mistaken, such as syntax newer than our TypeScript grammar."""
+
+    text: str
+    certain: bool
+
+
 def _blob_sha(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
@@ -69,13 +83,26 @@ def check_writable(path: str) -> None:
 
 
 class Workspace:
-    def __init__(self, files: dict[str, str], tree: dict[str, TreeEntry]):
+    def __init__(
+        self,
+        files: dict[str, str],
+        tree: dict[str, TreeEntry],
+        parsed: dict[str, tuple[str, FileFacts]] | None = None,
+    ):
         self._files = files
         self._tree = tree
         self._original: dict[str, str | None] = {}  # edited path -> content before (None: new)
+        # Parsed files, reused between graphs (and, in evals, between commits).
+        self._facts = {} if parsed is None else parsed
+        self._graph: CodeGraph | None = None
 
     @classmethod
-    def from_tarball(cls, data: bytes, tree: dict[str, TreeEntry]) -> Workspace:
+    def from_tarball(
+        cls,
+        data: bytes,
+        tree: dict[str, TreeEntry],
+        parsed: dict[str, tuple[str, FileFacts]] | None = None,
+    ) -> Workspace:
         """Keep the readable text files whose bytes match the commit exactly.
 
         Checking each file's git hash matters because GitHub's tarballs apply
@@ -108,9 +135,9 @@ class Workspace:
                         files[path] = raw.decode("utf-8")
                     except UnicodeDecodeError:
                         continue
-        except tarfile.TarError as e:
+        except (tarfile.TarError, EOFError, OSError, zlib.error) as e:
             raise GitHubError("GitHub sent an unreadable repository archive") from e
-        return cls(files, tree)
+        return cls(files, tree, parsed)
 
     # ── reading ──
     def list_files(self, prefix: str) -> str:
@@ -154,6 +181,84 @@ class Workspace:
         body = "\n".join(shown)
         end = start + len(shown) - 1
         return body + (f"\n... {len(lines) - end} more lines from {end + 1}" if end < len(lines) else "")
+
+    # ── the code map ──
+    @property
+    def files(self) -> Mapping[str, str]:
+        return MappingProxyType(self._files)
+
+    def graph(self) -> CodeGraph:
+        """The map of the code as edited so far."""
+        if self._graph is None:
+            self._graph = CodeGraph(self._files, self._facts)
+        return self._graph
+
+    def outline(self, path: str) -> str:
+        self._get(path)
+        graph = self.graph()
+        facts = graph.facts.get(path)
+        if facts is None:
+            raise WorkspaceError(f"no map for {path}; only Python, TypeScript and JavaScript are mapped")
+        defs = [f"  {d.line}-{d.end_line} {d.kind} {d.name}" for d in facts.definitions if d.kind != "variable"]
+        parts = [
+            "Defines:\n" + ("\n".join(defs[:MAX_LISTED]) or "  (nothing)"),
+            "Imports from this repository:\n" + _bullets(graph.imported(path)),
+            "Imported by:\n" + _bullets(graph.importers(path)),
+        ]
+        return "\n".join(parts)
+
+    def usages(self, path: str, name: str) -> str:
+        self._get(path)
+        graph = self.graph()
+        facts = graph.facts.get(path)
+        if facts is None:
+            raise WorkspaceError(f"no map for {path}; only Python, TypeScript and JavaScript are mapped")
+        if not any(d.name == name for d in facts.definitions):
+            near = [d.name for d in facts.definitions if d.name.endswith(f".{name}")]
+            hint = f"; did you mean {', '.join(near[:5])}?" if near else "; see outline"
+            raise WorkspaceError(f"{path} doesn't define {name!r}{hint}")
+        certain, possible = graph.usages(path, name)
+
+        def show(uses: list[tuple[str, int]]) -> str:
+            rows = []
+            for file, line in uses[:MAX_HITS]:
+                inside = graph.enclosing(file, line)
+                text = self._files[file].split("\n")[line - 1].strip()[:MAX_LINE_CHARS]
+                rows.append(f"  {file}:{line}{f' in {inside}' if inside else ''}: {text}")
+            if len(uses) > MAX_HITS:
+                rows.append(f"  ... {len(uses) - MAX_HITS} more")
+            return "\n".join(rows) or "  (none)"
+
+        note = f"\n{graph.skipped} large files were not mapped." if graph.skipped else ""
+        return (
+            f"Uses of {name} from {path}:\n{show(certain)}\n"
+            f"Same name on an object of unknown type, may be unrelated:\n{show(possible)}\n"
+            "Not traced: names built from strings, and HTTP calls between services. "
+            f"Use search_code for those.{note}"
+        )
+
+    def problems(self) -> list[Problem]:
+        """What the edits broke: files that no longer parse, and imports of
+        names that are gone. Problems that were already there don't count."""
+        found = []
+        changed = {c.path for c in self.changes()}
+        for path in sorted(changed):
+            before = self._original[path]
+            problem = syntax_error(path, self._files[path])
+            if problem and (before is None or not syntax_error(path, before)):
+                found.append(Problem(f"{path}: {problem}", certain=path.endswith((".py", ".json"))))
+        if changed:
+            originals = {p: c for p, c in {**self._files, **self._original}.items() if c is not None}
+            before_graph = CodeGraph(originals, dict(self._facts))
+            # By name, not line: an edit moves the imports below it.
+            known = {(b.importer, b.name, b.target) for b in before_graph.broken_imports()}
+            for b in sorted(self.graph().broken_imports(), key=lambda b: (b.importer, b.line)):
+                if (b.importer, b.name, b.target) not in known:
+                    found.append(Problem(
+                        f"{b.importer}:{b.line} imports {b.name!r} from {b.target}, which doesn't have it",
+                        certain=False,
+                    ))
+        return found
 
     # ── editing ──
     def edit(self, path: str, old_text: str, new_text: str) -> str:
@@ -201,3 +306,9 @@ class Workspace:
             raise WorkspaceError(f"a fix can touch at most {MAX_CHANGED_FILES} files")
         self._original.setdefault(path, self._files.get(path))
         self._files[path] = content
+        self._graph = None
+
+
+def _bullets(paths: list[str]) -> str:
+    more = f"\n  ... {len(paths) - MAX_HITS} more" if len(paths) > MAX_HITS else ""
+    return ("\n".join(f"  {p}" for p in paths[:MAX_HITS]) or "  (none)") + more

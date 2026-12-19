@@ -73,8 +73,18 @@ class FakeGitHub:
         self.blobs: dict[str, str] = {}
         self.committed: dict[str, str] = {}
         self.token_request: dict[str, Any] | None = None
+        self.token_requests: list[dict[str, Any]] = []
         self.revoked: list[str] = []
         self.log: list[tuple[str, str, str]] = []  # (method, path, authorization)
+        # sha -> its check runs; commits made here are called c1, c2, ...
+        self.runs: dict[str, list[dict[str, Any]]] = {}
+        self.suites: dict[str, list[dict[str, Any]]] = {}
+        self.statuses: dict[str, list[dict[str, Any]]] = {}
+        self.logs: dict[int, str] = {}
+        self.commits: dict[str, dict[str, Any]] = {"c0": {"message": "start", "parents": [], "files": self.files}}
+        self.denied: set[str] = set()  # permissions the App was not given
+        self.down = False
+        self.fail: dict[str, list[int]] = {}  # path -> statuses its next calls return
 
     @staticmethod
     def _repo(id: int, full_name: str, *, push: bool, archived: bool = False) -> dict[str, Any]:
@@ -84,8 +94,19 @@ class FakeGitHub:
     def app(self) -> GitHubApp:
         return GitHubApp(github_settings(), transport=httpx.MockTransport(self.handle))
 
+    def check(self, sha: str, name: str, conclusion: str | None, log: str = "", **extra: Any) -> None:
+        id = 100 + len(self.logs)
+        self.logs[id] = log
+        self.runs.setdefault(sha, []).append({
+            "id": id, "name": name, "status": "completed" if conclusion else "in_progress",
+            "conclusion": conclusion, "app": {"slug": "github-actions"}, "output": {}, **extra})
+
     def writes(self) -> list[str]:
         return [p for m, p, _ in self.log if m in ("POST", "PATCH") and p.startswith("/repos/")]
+
+    def _pull(self, pr: dict[str, Any]) -> dict[str, Any]:
+        """As GitHub returns it: head is an object, at the branch's latest commit."""
+        return {"state": "open", **pr, "head": {"sha": self.branches.get(pr["head"], "c0")}}
 
     def handle(self, req: httpx.Request) -> httpx.Response:
         path, auth = req.url.path, req.headers.get("Authorization", "")
@@ -108,42 +129,67 @@ class FakeGitHub:
             return ok(200, json={"repositories": self.user_repos})
         if path == "/app/installations/7/access_tokens":
             assert auth.startswith("Bearer ey")
+            if self.denied & body["permissions"].keys():
+                return ok(422, json={"message": "The permissions requested are not granted to this installation."})
             self.token_request = body
+            self.token_requests.append(body)
             return ok(201, json={"token": "inst-tok"})
 
         # codeload is another host: the token must not follow the redirect there.
         if req.url.host == "codeload.github.com":
             assert not auth
-            return ok(200, content=make_tarball(self.files))
+            return ok(200, content=make_tarball(self.commits[path.rsplit("/", 1)[1]]["files"]))
         assert auth == "Bearer inst-tok", (req.method, path, auth)
         if path == "/repositories/42":
             return ok(200, json={"full_name": "acme/web", "default_branch": "main", "private": self.private})
         rest = path.removeprefix("/repos/acme/web")
         if rest == "/collaborators/octocat/permission":
             return ok(200, json={"permission": self.permission, "user": {"id": self.permission_user_id}})
-        if rest == "/commits/main":
-            return ok(200, json={"sha": "c0", "commit": {"tree": {"sha": "t0"}}})
-        if rest == "/git/trees/t0":
+        if self.down:
+            return ok(503, json={"message": "unavailable"})
+        if self.fail.get(rest):
+            return ok(self.fail[rest].pop(0), json={"message": "refused by the fake"})
+        if m := re.fullmatch(r"/commits/(main|c\d+)", rest):
+            sha = "c0" if m[1] == "main" else m[1]
+            c = self.commits[sha]
+            return ok(200, json={"sha": sha, "commit": {"tree": {"sha": f"t{sha[1:]}"}, "message": c["message"]},
+                                 "parents": [{"sha": p} for p in c["parents"]]})
+        if m := re.fullmatch(r"/git/trees/t(\d+)", rest):
             tree = [{"path": p, "type": "blob", "mode": "100755" if p.endswith(".sh") else "100644",
-                     "sha": blob_sha(c)} for p, c in self.files.items()]
+                     "sha": blob_sha(c)} for p, c in self.commits[f"c{m[1]}"]["files"].items()]
             return ok(200, json={"tree": tree, "truncated": False})
-        if rest == "/tarball/c0":
-            return ok(302, headers={"Location": "https://codeload.github.com/acme/web/c0"})
+        if m := re.fullmatch(r"/tarball/(c\d+)", rest):
+            return ok(302, headers={"Location": f"https://codeload.github.com/acme/web/{m[1]}"})
+        if m := re.fullmatch(r"/commits/(c\d+)/(check-runs|check-suites|status)", rest):
+            key = m[2].replace("-", "_")
+            rows = {"check_runs": self.runs, "check_suites": self.suites, "status": self.statuses}[key]
+            return ok(200, json={"statuses" if key == "status" else key: rows.get(m[1], [])})
+        if m := re.fullmatch(r"/actions/jobs/(\d+)/logs", rest):
+            return ok(200, content=self.logs[int(m[1])].encode())
+        if m := re.fullmatch(r"/compare/(c\d+)\.\.\.(c\d+)", rest):
+            old, new = self.commits[m[1]]["files"], self.commits[m[2]]["files"]
+            return ok(200, json={"files": [{"filename": p, "patch": f"+{new[p].decode()}"}
+                                           for p in new if new[p] != old.get(p)]})
+        if m := re.fullmatch(r"/pulls/(\d+)", rest):
+            return ok(200, json=self._pull(self.pulls[int(m[1]) - 1]))
         if rest == "/pulls" and req.method == "GET":
             head = req.url.params["head"].removeprefix("acme:")
-            return ok(200, json=[p for p in self.pulls if p["head"] == head])
+            return ok(200, json=[self._pull(p) for p in self.pulls if p["head"] == head])
         if rest == "/git/blobs":
             content = base64.b64decode(body["content"])
             self.blobs[blob_sha(content)] = content.decode()
             return ok(201, json={"sha": blob_sha(content)})
         if rest == "/git/trees":
-            assert body["base_tree"] == "t0"
+            self.next_files = {**self.commits[f"c{body['base_tree'][1:]}"]["files"],
+                               **{e["path"]: self.blobs[e["sha"]].encode() for e in body["tree"]}}
             self.committed = {e["path"]: self.blobs[e["sha"]] for e in body["tree"]}
             self.modes = {e["path"]: e["mode"] for e in body["tree"]}
-            return ok(201, json={"sha": "t1"})
+            return ok(201, json={"sha": "new-tree"})
         if rest == "/git/commits":
-            assert body["tree"] == "t1" and body["parents"] == ["c0"]
-            return ok(201, json={"sha": "c1"})
+            assert body["tree"] == "new-tree"
+            sha = f"c{len(self.commits)}"
+            self.commits[sha] = {"message": body["message"], "parents": body["parents"], "files": self.next_files}
+            return ok(201, json={"sha": sha})
         if rest == "/git/refs":
             name = body["ref"].removeprefix("refs/heads/")
             if name in self.branches:
@@ -151,14 +197,17 @@ class FakeGitHub:
             self.branches[name] = body["sha"]
             return ok(201, json={})
         if m := re.fullmatch(r"/git/refs/heads/(.+)", rest):
+            if not body["force"] and self.commits[body["sha"]]["parents"] != [self.branches[m[1]]]:
+                return ok(422, json={"message": "Update is not a fast forward"})
             self.branches[m[1]] = body["sha"]
             return ok(200, json={})
         if rest == "/pulls":
             if body.get("draft") and not self.drafts_allowed:
                 return ok(422, json={"message": "Draft pull requests are not supported in this repository."})
-            pr = {**body, "html_url": f"https://github.com/acme/web/pull/{len(self.pulls) + 1}"}
+            number = len(self.pulls) + 1
+            pr = {**body, "number": number, "html_url": f"https://github.com/acme/web/pull/{number}"}
             self.pulls.append(pr)
-            return ok(201, json=pr)
+            return ok(201, json=self._pull(pr))
         raise AssertionError(f"unexpected GitHub call {req.method} {req.url}")
 
 
