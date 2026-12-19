@@ -38,6 +38,13 @@ class Settings(BaseSettings):
     # whatever credentials the Anthropic SDK finds, e.g. `ant auth login`.
     anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
 
+    # Spending limits for code fixes, counted from token usage.
+    max_usd_per_fix: float = Field(default=3.0, gt=0, alias="MAX_USD_PER_FIX")
+    max_usd_per_user_per_day: float = Field(default=15.0, gt=0, alias="MAX_USD_PER_USER_PER_DAY")
+    # Also work the fix queue inside the API process. Handy in development. Turn
+    # off when `python worker.py` runs on its own, so deploys don't interrupt fixes.
+    run_worker_in_api: bool = Field(default=True, alias="RUN_WORKER_IN_API")
+
     # GitHub App (services/github_app.py). All five or none: see github_configured.
     github_app_id: str | None = Field(default=None, alias="GITHUB_APP_ID")
     github_app_slug: str | None = Field(default=None, alias="GITHUB_APP_SLUG")
@@ -63,11 +70,6 @@ class Settings(BaseSettings):
     cors_origins: str = Field(
         default="http://localhost:3000,http://localhost:3001",
         alias="CORS_ORIGINS",
-    )
-
-    # Hyperspell GitHub beta toggle (drives the fixture fallback in code_refs.py)
-    hyperspell_github_available: bool = Field(
-        default=False, alias="HYPERSPELL_GITHUB_AVAILABLE"
     )
 
     @property

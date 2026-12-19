@@ -1,113 +1,68 @@
-"""Look up code references for a plan_item.
+"""Which files in the linked repository a plan item is probably about.
 
-Two paths:
-
-  1. Hyperspell GitHub search (when ``HYPERSPELL_GITHUB_AVAILABLE=true`` AND the
-     project has a hyperspell_user_id with a GitHub connection). 2s timeout.
-  2. Static fixture in ``backend/fixtures/seed_code_refs.json``. Substring-match
-     the ``code_query`` against the fixture keys; return the matching list.
-
-The static fallback is the demo-day safety net: if Hyperspell GitHub beta is
-unavailable or unconnected, we still produce believable file/line references
-for the canned demo signals (rate-limit, Safari login, CSV export).
+The repository is read once per plan (``load``) and every item is matched
+against it (``find``). The result is a hint for people reading the plan and for
+Claude, which checks it before editing. Without a linked repository there are
+no suggestions, rather than made-up ones.
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
-from settings import get_settings
+from supabase import Client
+
+from services import code_locate
+from services.github_app import READ_PERMISSIONS, GitHubApp, GitHubError
+from services.workspace import Workspace
 
 log = logging.getLogger(__name__)
 
-FIXTURE_PATH = Path(__file__).resolve().parent.parent / "fixtures" / "seed_code_refs.json"
-HYPERSPELL_GITHUB_TIMEOUT_S = 2.0
 MAX_REFS = 3
 
 
-@lru_cache(maxsize=1)
-def _load_fixture() -> dict[str, list[dict[str, Any]]]:
-    try:
-        raw = json.loads(FIXTURE_PATH.read_text())
-    except FileNotFoundError:
-        log.warning("seed_code_refs.json not found at %s", FIXTURE_PATH)
-        return {}
-    except json.JSONDecodeError as e:
-        log.warning("seed_code_refs.json invalid JSON: %s", e)
-        return {}
-    return {k: v for k, v in raw.items() if not k.startswith("_") and isinstance(v, list)}
+async def load(sb: Client, app: GitHubApp | None, project_id: str, user_id: str) -> Workspace | None:
+    """The project's repository, or None if there isn't one linked.
+    Raises GitHubError if it can't be read, or not by this user: being in the
+    project doesn't give someone access to its repository."""
+    if app is None:
+        return None
+    query = sb.table("project_repositories").select("*").eq("project_id", project_id).limit(1)
+    rows = (await asyncio.to_thread(query.execute)).data
+    if not rows:
+        return None
+    link = rows[0]
+    query = sb.table("github_accounts").select("*").eq("user_id", user_id).limit(1)
+    accounts = (await asyncio.to_thread(query.execute)).data
+    if not accounts:
+        raise GitHubError("connect your GitHub account to get them")
+    login = accounts[0]["login"]
+    async with app.repo(
+        installation_id=link["installation_id"], repo_id=link["repo_id"], permissions=READ_PERMISSIONS
+    ) as repo:
+        if not await repo.user_can_push(login=login, github_user_id=accounts[0]["github_user_id"]):
+            raise GitHubError(f"@{login} can't push to the linked repository")
+        head = await repo.commit()
+        tree = await repo.tree(head.tree_sha)
+        tarball = await repo.tarball(head.sha)
+    ws = await asyncio.to_thread(Workspace.from_tarball, tarball, tree)
+    await asyncio.to_thread(ws.graph)
+    return ws
 
 
-def _fixture_match(query: str) -> list[dict[str, Any]]:
-    """Substring-match the query against fixture keys."""
-    if not query:
+async def find(ws: Workspace | None, item: dict[str, Any]) -> list[dict[str, Any]]:
+    """Up to ``MAX_REFS`` of ``{path, lines, symbol}``, likeliest first."""
+    if ws is None:
         return []
-    fixture = _load_fixture()
-    q_lower = query.lower()
-    # Score = length of the longest matching key substring; pick top match.
-    best_key: str | None = None
-    best_score = 0
-    for key in fixture:
-        kl = key.lower()
-        if kl in q_lower or q_lower in kl:
-            score = len(set(kl.split()) & set(q_lower.split())) or len(kl)
-            if score > best_score:
-                best_score = score
-                best_key = key
-    if not best_key:
-        return []
-    return list(fixture[best_key][:MAX_REFS])
+    query = " ".join(str(item.get(k) or "") for k in ("code_query", "title", "description"))
+    return await asyncio.to_thread(code_locate.suggest, ws.files, ws.graph(), query, MAX_REFS)
 
 
-async def get_code_refs(
-    *, query: str, hyperspell_user_id: str | None = None
-) -> list[dict[str, Any]]:
-    """Return ≤3 code references for a plan_item's ``code_query``.
-
-    Each reference is ``{"path": str, "lines": str, "snippet": str}``.
-    """
-    settings = get_settings()
-    if settings.hyperspell_github_available and hyperspell_user_id:
-        try:
-            refs = await asyncio.wait_for(
-                _hyperspell_github_search(query=query, hyperspell_user_id=hyperspell_user_id),
-                timeout=HYPERSPELL_GITHUB_TIMEOUT_S,
-            )
-            if refs:
-                return refs
-        except TimeoutError:
-            log.info("Hyperspell GitHub search timed out for %r", query)
-        except Exception as e:  # noqa: BLE001
-            log.warning("Hyperspell GitHub search failed: %s", e)
-    return _fixture_match(query)
-
-
-async def _hyperspell_github_search(
-    *, query: str, hyperspell_user_id: str
-) -> list[dict[str, Any]]:
-    # Imported here so unit tests / non-Hyperspell paths don't pay the cost.
-    from services import hyperspell
-
-    res = await hyperspell.search_with_answer(
-        hyperspell_user_id=hyperspell_user_id,
-        query=query,
-        hs_sources=["github"],
-        answer=False,
-        max_results=MAX_REFS,
-    )
-    out: list[dict[str, Any]] = []
-    for hit in res.hits:
-        # Hyperspell search hits don't carry line ranges; surface what we can.
-        out.append(
-            {
-                "path": hit.title or hit.resource_id or "",
-                "lines": "",
-                "snippet": "",
-                "ref_url": hit.ref_url,
-            }
-        )
-    return out
+def ground(payload: dict[str, Any], ws: Workspace | None, refs: list[dict[str, Any]]) -> dict[str, Any]:
+    """A drafted PR with only files that exist in the repository: the drafting
+    model sometimes names ones that don't."""
+    named = payload.get("files_to_touch")
+    named = [str(p) for p in named] if isinstance(named, list) else []
+    real = [p for n in named if ws and (p := code_locate.exists_as(ws.files, n))]
+    return {**payload, "files_to_touch": list(dict.fromkeys(real)) or [r["path"] for r in refs]}

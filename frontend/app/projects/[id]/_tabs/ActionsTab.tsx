@@ -3,10 +3,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { GitHubPanel } from "@/components/GitHubPanel";
+import { PlanItemSources } from "@/components/PlanItemSources";
 import { supabase } from "@/lib/supabase";
 
 type ActionType = "linear_ticket" | "github_pr" | "devin_handoff";
 type ActionStatus = "draft" | "executing" | "executed" | "failed";
+type CiStatus = "pending" | "passing" | "failing" | "none" | "unknown";
 
 type GeneratedAction = {
   id: string;
@@ -20,6 +22,9 @@ type GeneratedAction = {
   error: string | null;
   progress: string | null;
   claimed_at: string | null;
+  ci_status: CiStatus | null;
+  ci_summary: string | null;
+  changed_files: string[] | null;
   created_at: string;
 };
 
@@ -35,7 +40,8 @@ const ACTION_META: Record<ActionType, { label: string; emoji: string; tone: stri
   devin_handoff: { label: "Devin handoff", emoji: "🤖", tone: "border-cyan-200" },
 };
 
-// Matches STALE_CLAIM_AFTER in backend/routers/actions.py.
+// Matches STALE_CLAIM_AFTER in backend/routers/actions.py. Not for GitHub: those
+// wait in a queue that recovers by itself.
 const STALE_CLAIM_MS = 20 * 60 * 1000;
 
 const CATEGORY_EMOJI: Record<PlanItemRef["category"], string> = {
@@ -346,6 +352,7 @@ function PlanItemGroup({
           {actions.length} action{actions.length === 1 ? "" : "s"}
         </span>
       </header>
+      {planItem && <PlanItemSources planItemId={planItem.id} />}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         {actions.map((a) => (
@@ -390,6 +397,7 @@ function ActionCard({
   // The server lets go of a claim this old: the job died with a restart.
   const abandoned =
     action.status === "executing" &&
+    action.action_type !== "github_pr" &&
     !!action.claimed_at &&
     Date.now() - Date.parse(action.claimed_at) > STALE_CLAIM_MS;
   const isExecuting = (action.status === "executing" && !abandoned) || busy;
@@ -407,11 +415,16 @@ function ActionCard({
       </div>
       <div className="text-[13px] font-medium text-ink-900 line-clamp-2">{headline}</div>
       {detail && <p className="text-[12px] text-ink-600 line-clamp-3 leading-snug">{detail}</p>}
-      <Payload payload={payload} type={action.action_type} />
+      {action.changed_files ? (
+        <ChangedFiles files={action.changed_files} />
+      ) : (
+        <Payload payload={payload} type={action.action_type} />
+      )}
 
       <div className="flex-1" />
 
-      {isExecuting && action.progress && (
+      {action.ci_status && <CiLine status={action.ci_status} summary={action.ci_summary} />}
+      {action.progress && (
         <div role="status" className="text-[11px] text-ink-600 break-words">
           {action.progress}…
         </div>
@@ -537,6 +550,40 @@ function Payload({ payload, type }: { payload: Record<string, unknown>; type: Ac
     }
   }
   return null;
+}
+
+const CI: Record<CiStatus, { label: string; cls: string }> = {
+  pending: { label: "Checks running", cls: "text-cyan-700" },
+  passing: { label: "Checks pass", cls: "text-emerald-700" },
+  failing: { label: "Checks fail", cls: "text-rose-700" },
+  none: { label: "No checks", cls: "text-ink-600" },
+  unknown: { label: "Checks unclear", cls: "text-amber-700" },
+};
+
+function CiLine({ status, summary }: { status: CiStatus; summary: string | null }) {
+  return (
+    <div role="status" className="text-[11px] text-ink-600 break-words">
+      <span className={`font-semibold ${CI[status].cls}`}>{CI[status].label}</span>
+      {summary && <> · {summary}</>}
+    </div>
+  );
+}
+
+function ChangedFiles({ files }: { files: string[] }) {
+  return (
+    <details className="text-[11px] text-ink-600">
+      <summary className="cursor-pointer hover:text-ink-900">
+        {files.length} file{files.length === 1 ? "" : "s"} changed
+      </summary>
+      <ul className="mt-1 space-y-0.5 pl-3 font-mono">
+        {files.map((f) => (
+          <li key={f} className="break-all">
+            {f}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
 }
 
 function ActionStatusPill({ status }: { status: ActionStatus }) {

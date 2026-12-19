@@ -11,7 +11,7 @@ Built in one day by a team of three at the Nozomio Hackathon (May 2026, "Company
 1. **Ingests organisational context.** Hyperspell's hosted OAuth connects Slack, Drive and Notion. A background job mirrors each source into `project_context`, embeds every document with `text-embedding-3-small`, and streams progress to the UI over Supabase Realtime.
 2. **Listens to meetings.** A browser voice agent on the **OpenAI Realtime API** (WebRTC) transcribes the call, turns each turn into typed notes (decision, blocker, action item, …), and **calls a retrieval tool mid-meeting**. The relevant doc or thread appears on a live board on screen while the topic is still being discussed.
 3. **Turns the week into work.** On demand, a three-stage **GPT-5** pipeline (gpt-4.1 fallback) runs: synthesise the week's notes and documents into a knowledge document, categorise it into `bug_fix` / `new_feature` / `maintenance` items, and draft a Linear ticket, GitHub PR and Devin handoff per item. Drafts are stored with `status='draft'` and only leave the system through an explicit execute call.
-4. **Writes the fix.** Each user signs in and connects their own GitHub. Executing a GitHub action has **Claude** read the linked repository and write the change, and the backend opens a **draft PR** ([how it works and how to set it up](docs/github-code-fixes.md)).
+4. **Writes the fix.** Each user signs in and connects their own GitHub. Executing a GitHub action has **Claude** read the linked repository and write the change, and the backend opens a **draft PR**. It then follows the PR's checks, and if one fails Claude reads the log and pushes a correction ([how it works and how to set it up](docs/github-code-fixes.md)).
 
 ## Architecture
 
@@ -27,6 +27,7 @@ flowchart LR
     PLAN["POST /plan/generate"]
     EXE["POST /actions/{id}/execute"]
   end
+  WK["Worker<br/>writes fixes · follows CI"]
   DB[("Supabase Postgres + pgvector<br/>RLS · Realtime · Auth")]
   HS["Hyperspell<br/>Slack · Drive · Notion"]
   OAI["OpenAI<br/>gpt-5 · embeddings"]
@@ -40,9 +41,12 @@ flowchart LR
   CQ -. "best effort, 0.5 s cap" .-> HS
   ING --> HS
   ING & PLAN --> OAI
-  ING & PLAN & EXE --> DB
-  EXE --> CL
-  EXE --> GH
+  ING & PLAN --> DB
+  EXE -- "queue a fix" --> DB
+  DB -- "lease (SKIP LOCKED)" --> WK
+  WK --> CL
+  WK -- "draft PR" --> GH
+  GH -- "check results, logs" --> WK
   DB -- "Realtime: progress, notes, status" --> UI
 ```
 
@@ -57,7 +61,11 @@ flowchart LR
 | **Hybrid ranking.** Cosine similarity blended with lexical overlap (catches ticket keys and service names that embeddings blur), recency and note type. The public `score` stays raw similarity, so the ranking can change without breaking the voice client's contract. | `_hybrid_rerank` in [`routers/context.py`](backend/routers/context.py) |
 | **Structured output: forced function call, then validated.** Each LLM stage pins `tool_choice` to one function, then checks meaning in code (category whitelist mirrors the Postgres enum, confidence clamped). A schema constrains shape, not meaning. | [`services/llm.py`](backend/services/llm.py), [`services/categorizer.py`](backend/services/categorizer.py) |
 | **Human in the loop by schema.** `draft → executing → executed/failed` is a Postgres enum. Execution is claimed with one conditional `UPDATE`, so concurrent clicks dispatch a draft once. | [`routers/actions.py`](backend/routers/actions.py) |
-| **The model proposes, the backend acts.** Claude edits an in-memory copy of the repo through five file tools. It never holds a GitHub token, can't run code, and can't change CI config or open common secret files. The backend turns its edits into a commit. | [`services/code_agent.py`](backend/services/code_agent.py), [`services/workspace.py`](backend/services/workspace.py) |
+| **The model proposes, the backend acts.** Claude edits an in-memory copy of the repo through a fixed set of file tools. It never holds a GitHub token, can't run code, and can't change CI config or open common secret files. The backend turns its edits into a commit. | [`services/code_agent.py`](backend/services/code_agent.py), [`services/workspace.py`](backend/services/workspace.py) |
+| **Fixes are tested by the repo's own CI, and failures go back to Claude.** It gets the log and its own diff, and corrects the same PR at most twice. Checks that already failed without the change are ignored, and it stops as soon as a person pushes to the branch. | [`services/code_fix.py`](backend/services/code_fix.py) |
+| **A code graph, rebuilt for every fix.** Parsing finds what uses a function through imports, aliases and re-exports, so Claude can update callers, and an edit that breaks another file's import is sent back before a PR exists. Building it takes 5 to 10 s for Django's 3,000 files, so there is no stored copy to go stale. | [`services/code_graph.py`](backend/services/code_graph.py) |
+| **The fix queue is a Postgres table.** Workers lease jobs with `FOR UPDATE SKIP LOCKED`. A dead worker's job is picked up by another, and one that was only slow can't overwrite it. Spending limits are checked in the same transaction that queues the job. | [`fix_jobs.sql`](supabase/migrations/20261219090000_fix_jobs.sql), [`worker.py`](backend/worker.py) |
+| **Every PR traces back to a conversation.** Plan items cite the notes and documents they came from by label, invented labels are dropped, and the links are stored as rows. | [`plan_item_sources.sql`](supabase/migrations/20261219090100_plan_item_sources.sql) |
 | **Access is checked twice, differently.** The browser reads Postgres directly, so RLS keys every table on project membership. The backend bypasses RLS, so every route checks membership itself, and a test walks the whole API to prove none is open. | [`project_members_and_rls.sql`](supabase/migrations/20261218090000_project_members_and_rls.sql), [`services/access.py`](backend/services/access.py), [`tests/test_access.py`](backend/tests/test_access.py) |
 
 ## Stack
@@ -112,20 +120,20 @@ cd backend && pytest && ruff check .
 cd frontend && pnpm exec tsc --noEmit && pnpm test
 ```
 
-The backend tests run the real routers and pipeline against an in-memory fake of the Supabase client, so they need no database or API keys. The GitHub and Claude clients run for real against fake HTTP servers. The access policies are tested separately on a real Postgres with pgvector: `DATABASE_URL=… pytest supabase/tests`.
+The backend tests run the real routers and pipeline against an in-memory fake of the Supabase client, so they need no database or API keys. The GitHub and Claude clients run for real against fake HTTP servers. The access policies and the fix queue are tested separately on a real Postgres with pgvector: `DATABASE_URL=… pytest supabase/tests`.
 
 ## Scope and known limitations
 
 This started as a one-day hackathon build, and some edges are deliberately simple:
 
 - **Linear and Devin executors are stubs.** They log the drafted payload and return a placeholder URL. GitHub is real.
-- **Code fixes are untested until CI runs.** Claude has no sandbox to run the repository's tests in ([all limits](docs/github-code-fixes.md#limits)).
-- **No spending limits beyond a cap on running fixes.** Anyone who can sign up can use the server's API keys, so turn off open sign-ups on a public deployment ([how](docs/github-code-fixes.md#limits)).
+- **Code fixes are only as tested as the repository's CI.** Claude has no sandbox of its own to run tests in ([all limits](docs/github-code-fixes.md#limits)).
+- **Only code fixes have a spending limit.** Plans and voice sessions don't, so turn off open sign-ups on a public deployment ([how](docs/github-code-fixes.md#limits)).
 - **No teammate invites.** Projects support several members, but adding one is a SQL insert for now ([how](supabase/README.md#adding-a-teammate)). Every member has the same rights.
 - **No scheduler.** "Weekly" means the plan is scoped to the ISO week; generation runs when someone clicks Generate.
-- **Jobs run in-process** (FastAPI `BackgroundTasks`). Orphaned runs are reaped, but a restart still loses the in-flight run. The next step is a worker that claims rows with `FOR UPDATE SKIP LOCKED`.
-- **Code references** for drafted PRs come from a small fixture unless Hyperspell's GitHub connector is enabled (`HYPERSPELL_GITHUB_AVAILABLE`).
-- **No offline evaluation** of the generated plan items yet.
+- **Plans and ingest run in the API process** (FastAPI `BackgroundTasks`). Orphaned runs are reaped, but a restart still loses the one in flight. Code fixes have a durable queue.
+- **The code graph covers Python, TypeScript and JavaScript**, and doesn't see HTTP calls between a frontend and a backend.
+- **Evaluation covers locating code, not plan quality.** File suggestions are [measured on Django](backend/README.md#accuracy-tests). The replay of whole fixes is written but not run yet, and generated plan items have no evaluation.
 
 ## Post-hackathon changes
 
@@ -138,6 +146,7 @@ After the event (Nov–Dec 2026) it was hardened and extended:
 - `/context/query` runs local and Hyperspell search **concurrently**. Synchronous DB calls no longer block the event loop. OpenAI calls have explicit timeouts, and bulk embeddings are batched.
 - Documents are dated by their own modified time rather than ingest time, so "this week" means this week.
 - **Real logins and real GitHub PRs** (Dec 2026): Supabase Auth with per-project membership replaced the shared demo token and public reads, and the GitHub executor went from a stub to Claude-written draft PRs.
+- **Code fixes that hold up** (Dec 2026): a durable queue and worker, a code graph, corrections when CI fails, spending limits, links from each plan item to the conversations behind it, and accuracy tests on real repositories.
 - Removed leftover Anthropic config and unused dependencies (the planning pipeline is OpenAI). Added a test suite, ruff and CI.
 
 ## Team
