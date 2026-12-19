@@ -238,7 +238,7 @@ class Workspace:
         )
 
     def problems(self) -> list[Problem]:
-        """What the edits broke: files that no longer parse, and imports of
+        """What the edits broke: files that no longer parse, and uses of
         names that are gone. Problems that were already there don't count."""
         found = []
         changed = {c.path for c in self.changes()}
@@ -251,11 +251,11 @@ class Workspace:
             originals = {p: c for p, c in {**self._files, **self._original}.items() if c is not None}
             before_graph = CodeGraph(originals, dict(self._facts))
             # By name, not line: an edit moves the imports below it.
-            known = {(b.importer, b.name, b.target) for b in before_graph.broken_imports()}
-            for b in sorted(self.graph().broken_imports(), key=lambda b: (b.importer, b.line)):
+            known = {(b.importer, b.name, b.target) for b in before_graph.broken_references()}
+            for b in sorted(self.graph().broken_references(), key=lambda b: (b.importer, b.line)):
                 if (b.importer, b.name, b.target) not in known:
                     found.append(Problem(
-                        f"{b.importer}:{b.line} imports {b.name!r} from {b.target}, which doesn't have it",
+                        f"{b.importer}:{b.line} uses {b.name!r} from {b.target}, which doesn't have it",
                         certain=False,
                     ))
         return found

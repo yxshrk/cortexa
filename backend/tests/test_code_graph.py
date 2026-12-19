@@ -67,7 +67,7 @@ def test_a_module_named_like_a_library_is_not_the_library():
     graph = CodeGraph(PY)
     assert graph.resolve("api/app/copy.py", "copy") is None
     assert graph.resolve("api/app/views.py", "os") is None
-    assert graph.broken_imports() == CodeGraph(TS).broken_imports() == set()
+    assert graph.broken_references() == CodeGraph(TS).broken_references() == set()
 
 
 @pytest.mark.parametrize(("path", "source", "broken"), [
@@ -90,14 +90,14 @@ def test_calls_on_a_shared_instance_are_possible_uses():
     assert CodeGraph(files).usages("web/db.ts", "Api.get") == ([], [("web/use.ts", 2)])
 
 
-def test_names_defined_in_unusual_ways_are_not_broken_imports():
+def test_names_defined_in_unusual_ways_are_not_broken_references():
     files = {
         "a.py": "def f():\n    global G\n    G = 1\n\nif (W := 1): pass\nmatch W:\n    case [M]: pass\n",
         "b.py": "from a import G, W, M\n",
         "a.d.ts": "export declare const D: number;\n",
         "b.ts": 'import { D } from "./a";\n',
     }
-    assert CodeGraph(files).broken_imports() == set()
+    assert CodeGraph(files).broken_references() == set()
 
 
 # Files a linked repository could contain, by accident or not. Each of these
@@ -115,7 +115,7 @@ STAR = {f"p/m{i}.py": "".join(f"from .m{j} import *\n" for j in range(12) if j !
 def test_hostile_files_do_not_hang(files):
     start = time.process_time()
     graph = CodeGraph(files)
-    graph.broken_imports()
+    graph.broken_references()
     for path in graph.facts:
         graph.importers(path)
     assert time.process_time() - start < 5
@@ -155,10 +155,46 @@ def test_problems_lists_only_what_the_edit_broke():
     assert ws.problems() == []
     ws.edit("bad.py", "def (", "def ((")  # already broken before
     ws.edit("api/app/billing.py", "def charge(n)", "\n\ndef invoice(n)")
-    # Only where it broke: views.py gets the name through shortcuts.py.
-    assert [(p.text.split(" imports")[0], p.certain) for p in ws.problems()] == [("api/app/shortcuts.py:1", False)]
+    # Only where it broke: views.py imports the name through shortcuts.py, so
+    # its import isn't listed, but its billing.charge() is.
+    assert [(p.text.split(" uses")[0], p.certain) for p in ws.problems()] == [
+        ("api/app/shortcuts.py:1", False), ("api/app/views.py:6", False)]
     ws.edit("api/app/billing.py", "def invoice(n)", "def charge(n)")
     assert ws.problems() == []
+
+
+def test_uses_through_the_module_count_too():
+    ws = workspace({
+        "app/__init__.py": "", "app/sub.py": "x = 1\n",
+        "app/access.py": "def check():\n    pass\n\ndef keep():\n    pass\n",
+        "app/a.py": "from app import access\nimport app\n\naccess.check()\naccess.keep()\napp.sub.x\n",
+        "web/lib.ts": "export function load() {}\n", "web/page.ts": "import * as lib from './lib'\nlib.load()\n",
+    })
+    ws.edit("app/access.py", "def check", "def verify")
+    ws.edit("web/lib.ts", "load", "fetchAll")
+    assert [p.text for p in ws.problems()] == [
+        "app/a.py:4 uses 'check' from app/access.py, which doesn't have it",
+        "web/page.ts:2 uses 'load' from web/lib.ts, which doesn't have it",
+    ]
+
+
+@pytest.mark.parametrize(("path", "source"), [
+    ("a.py", "import config\ndef f(config): return config.gone\n"),
+    ("a.py", "import config\ndef f(config: object = None): return config.gone\n"),
+    ("a.py", "import config\nx = [config.gone for config in y]\n"),
+    ("a.py", "import config\ndef f():\n    config = g()\n    return config.gone\n"),
+    ("a.py", "import config\nwith g() as config:\n    config.gone\n"),
+    ("a.py", "import config\nconfig.__file__\nconfig.__name__\n"),
+    ("a.py", "import config\nconfig.gone = 1\nconfig.gone\n"),
+    ("a.py", "import made\nmade.Anything\n"),
+    ("a.ts", "import * as lib from './lib'\nfunction f(lib: any) { return lib.gone }\n"),
+    ("a.ts", "import * as lib from './lib'\nys.map(lib => lib.gone)\n"),
+    ("a.ts", "import * as lib from './lib'\nfor (const lib of libs) lib.gone\n"),
+    ("a.ts", "import * as lib from './lib'\nfunction f() { const { lib } = g(); return lib.gone }\n"),
+])
+def test_a_name_reused_for_something_else_is_not_the_module(path, source):
+    files = {"config.py": "x = 1\n", "made.py": "globals().update(f())\n", "lib.ts": "export const x = 1\n"}
+    assert CodeGraph({**files, path: source}).broken_references() == set()
 
 
 def test_new_import_of_a_missing_name_is_a_problem():
