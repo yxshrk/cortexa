@@ -38,19 +38,6 @@ export function VoiceAgent({
   }, []);
   useEffect(() => () => connection?.close(), [connection]);
 
-  async function loadBriefing() {
-    setStatus("loading");
-    setError(null);
-
-    try {
-      setBriefing(await fetchBriefing());
-      setStatus("ready");
-    } catch (err) {
-      setStatus("error");
-      setError(err instanceof Error ? err.message : "Failed to load briefing.");
-    }
-  }
-
   async function startMicListener() {
     await startListener("mic");
   }

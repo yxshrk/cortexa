@@ -52,7 +52,7 @@ jobs:
       - run: pytest supabase/tests
 
   frontend:
-    name: Frontend (typecheck + tests + build)
+    name: Frontend (lint + typecheck + tests + build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -68,7 +68,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec tsc --noEmit
+      - run: pnpm lint
+      - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
         env:

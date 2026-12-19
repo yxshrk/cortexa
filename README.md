@@ -118,7 +118,7 @@ pnpm dev                           # http://localhost:3000
 
 ```bash
 cd backend && pytest && ruff check .
-cd frontend && pnpm exec tsc --noEmit && pnpm test
+cd frontend && pnpm lint && pnpm typecheck && pnpm test
 ```
 
 The backend tests run the real routers and pipeline against an in-memory fake of the Supabase client, so they need no database or API keys. The GitHub and Claude clients run for real against fake HTTP servers. So does the Hyperspell client. The access policies, search, plan saving and the fix queue are tested separately on a real Postgres with pgvector: `DATABASE_URL=… pytest supabase/tests`.
