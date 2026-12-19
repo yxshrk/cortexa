@@ -59,11 +59,6 @@ class Settings(BaseSettings):
         default="http://localhost:3000/github/callback", alias="GITHUB_CALLBACK_URL"
     )
 
-    # Reserved: the Linear and Devin executors are still stubs.
-    linear_token: str | None = Field(default=None, alias="LINEAR_TOKEN")
-    linear_team_id: str | None = Field(default=None, alias="LINEAR_TEAM_ID")
-    devin_token: str | None = Field(default=None, alias="DEVIN_TOKEN")
-
     # App
     env: str = Field(default="dev", alias="ENV")
     port: int = Field(default=8000, alias="PORT")

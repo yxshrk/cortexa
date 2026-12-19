@@ -28,7 +28,7 @@ ROUTES = [
 
 
 def test_route_list_is_complete():
-    assert len(ROUTES) >= 25
+    assert len(ROUTES) >= 20
     assert ("POST", "/actions/{action_id}/execute") in ROUTES
 
 
@@ -45,18 +45,12 @@ PROJECT_ROUTES = [
     ("POST", "/plan/generate", {"json": {"projectId": "p1"}}),
     ("POST", "/ingest/hyperspell", {"json": {"projectId": "p1"}}),
     ("DELETE", "/ingest/document/d1", {}),
-    ("POST", "/search", {"json": {"projectId": "p1", "query": "q"}}),
     ("POST", "/meetings/start", {"json": {"projectId": "p1"}}),
     ("POST", "/meetings/m1/end", {}),
     ("POST", "/connect/start", {"json": {"projectId": "p1", "source": "slack"}}),
     ("GET", "/connect/status", {"params": {"projectId": "p1"}}),
     ("GET", "/connect/integrations", {"params": {"projectId": "p1"}}),
     ("POST", "/connect/revoke", {"json": {"projectId": "p1", "source": "slack"}}),
-    ("POST", "/memories/add", {"json": {"projectId": "p1", "text": "t"}}),
-    ("GET", "/memories/status", {"params": {"projectId": "p1"}}),
-    ("POST", "/memories/web-crawl", {"json": {"projectId": "p1", "url": "https://x.test"}}),
-    ("POST", "/memories/session", {"json": {"projectId": "p1", "history": []}}),
-    ("POST", "/memories/upload", {"data": {"projectId": "p1"}, "files": {"file": b"x"}}),
     ("POST", "/github/connect/start", {"json": {"projectId": "p1"}}),
     ("GET", "/github/status", {"params": {"projectId": "p1"}}),
     ("PUT", "/github/repository", {"json": {"projectId": "p1", "repoId": 1}}),

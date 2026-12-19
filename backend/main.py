@@ -21,11 +21,9 @@ from routers import (
     github,
     ingest,
     meetings,
-    memories,
     plan,
     projects,
     realtime,
-    search,
 )
 from services import runs
 from services.github_app import get_github_app
@@ -79,7 +77,7 @@ app.add_middleware(
 
 for module in (
     actions, connect, context, github, ingest, meetings,
-    memories, plan, projects, realtime, search,
+    plan, projects, realtime,
 ):
     app.include_router(module.router)
 
