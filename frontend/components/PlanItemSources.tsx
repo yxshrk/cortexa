@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { isWebLink } from "@/lib/links";
 import { supabase } from "@/lib/supabase";
 
 type Source = {
@@ -73,9 +74,4 @@ function Kind({ children }: { children: React.ReactNode }) {
 
 function When({ ts }: { ts: string }) {
   return <time dateTime={ts}>({new Date(ts).toLocaleDateString()})</time>;
-}
-
-// The link comes from a connected app, so don't trust its scheme.
-function isWebLink(url: string | null): url is string {
-  return !!url && /^https?:\/\//i.test(url);
 }

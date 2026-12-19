@@ -2,9 +2,9 @@
 
 import { use, useEffect, useState } from "react";
 import Link from "next/link";
-import CompanyKnowledgeTab from "./_tabs/CompanyKnowledgeTab";
-import KnowledgeDocTab from "./_tabs/KnowledgeDocTab";
-import ActionsTab from "./_tabs/ActionsTab";
+import CompanyKnowledgeTab from "./_tabs/company-knowledge/CompanyKnowledgeTab";
+import KnowledgeDocTab from "./_tabs/knowledge-doc/KnowledgeDocTab";
+import ActionsTab from "./_tabs/actions/ActionsTab";
 import { supabase } from "@/lib/supabase";
 
 type Tab = "knowledge_inputs" | "knowledge_doc" | "actions";

@@ -8,12 +8,12 @@ Next.js 15 (App Router) app: the project views and the in-browser meeting voice 
 app/
   page.tsx                         project list
   projects/[id]/page.tsx           project shell (tabs)
-  projects/[id]/_tabs/
-    CompanyKnowledgeTab.tsx        Connectors + Meeting Notes
-    ConnectorsTab.tsx              Hyperspell OAuth + ingest progress (Realtime)
-    _panels/MeetingNotesPanel.tsx  meetings, live notes, voice agent
-    KnowledgeDocTab.tsx            weekly knowledge doc + plan generation trace (Realtime)
-    ActionsTab.tsx                 drafted Linear / GitHub / Devin actions, Execute
+  projects/[id]/_tabs/             one folder per tab: the tab, its parts, its types
+    company-knowledge/             Connectors + Meeting Notes; meetings, live notes, voice agent
+    connectors/                    connect apps, sync, look through the copied documents
+      syncState.ts                 what to show about syncing (pure function, tested)
+    knowledge-doc/                 the week's knowledge document, plan items, live run progress
+    actions/                       drafted Linear / GitHub / Devin actions, run a GitHub fix
   connect/return/page.tsx          OAuth popup return page
   github/callback/page.tsx         GitHub App return page
   api/voice/summarize/route.ts     server route: transcript turn → typed notes + embeddings (gpt-4.1)
@@ -23,9 +23,15 @@ components/
   VoiceAgent.tsx                   OpenAI Realtime session, tool calls to /context/query
   MeetingContextBoard.tsx, LiveContextDiagram.tsx   live React Flow board of retrieved context
   BriefingPanel.tsx                pre-meeting briefing
+  Notice.tsx, FlowBar.tsx, SourceChip.tsx, PlanItemSources.tsx   small shared pieces
 lib/
   supabase.ts                      browser Supabase client (publishable key, signed-in session)
   api.ts                           backend calls with the user's access token
+  http.ts                          turns a failed response into one readable error
+  useProjectRows.ts                a project's rows from one table, kept live by Realtime
+  realtimeRows.ts                  applies one live change to a list of rows
+  db.ts                            row types and helpers that several tabs share
+  connectors.ts                    the apps a project can connect
   github.ts                        GitHub connect flow
   realtime.ts                      WebRTC handshake + session config (gpt-realtime, transcription, VAD)
   meetingAudio.ts                  mixes meeting-tab audio and mic into one stream
@@ -41,7 +47,7 @@ Users sign in with Supabase Auth (GitHub or an email link). The browser then rea
 pnpm install
 cp .env.local.example .env.local
 pnpm dev            # http://localhost:3000
-pnpm exec tsc --noEmit
+pnpm lint && pnpm typecheck && pnpm test
 ```
 
 | Variable | Used for |
