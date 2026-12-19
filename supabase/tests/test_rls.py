@@ -10,7 +10,7 @@ psycopg = pytest.importorskip("psycopg")
 READABLE = ["projects", "meetings", "meeting_notes", "meeting_transcript_chunks", "project_context",
             "knowledge_documents", "plan_items", "generated_actions", "generation_runs",
             "plan_item_sources"]
-BACKEND_ONLY = ["github_accounts", "github_repo_grants", "project_repositories", "fix_jobs"]
+BACKEND_ONLY = ["github_accounts", "github_repo_grants", "project_repositories", "fix_jobs", "document_chunks"]
 
 
 @pytest.mark.parametrize("table", READABLE)
@@ -51,7 +51,9 @@ def test_member_can_add_notes_to_their_meeting_only(world):
     "update generated_actions set status = 'executed'",
     "insert into project_members (project_id, user_id) select id, auth.uid() from projects",
     "select * from create_project('mine', auth.uid())",
-    "select * from search_context(gen_random_uuid(), null, 1)",
+    "select * from search_project(gen_random_uuid(), null, 'x', 1)",
+    "select save_document('{}', '[]')",
+    "select save_plan(gen_random_uuid(), now()::date, '{}', '[]')",
     "select enqueue_fix(gen_random_uuid(), auth.uid(), 2, 1, 1)",
     "select * from claim_fix_job(60, 2)",
     "select save_fix_job(gen_random_uuid(), gen_random_uuid(), 60)",

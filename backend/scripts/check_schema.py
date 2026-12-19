@@ -64,7 +64,10 @@ EXPECTED: dict[str, set[str]] = {
     "project_context": {
         "id", "project_id", "source", "external_id", "title", "snippet",
         "full_text", "content_hash", "author", "ref_url", "source_created_at",
-        "source_updated_at", "embedding", "ingested_at", "ts",
+        "source_updated_at", "chunk_count", "ingested_at", "ts",
+    },
+    "document_chunks": {
+        "id", "project_id", "document_id", "position", "title", "text", "embedding",
     },
     "knowledge_documents": {
         "id", "project_id", "week_start", "week_end", "status", "summary",
@@ -144,20 +147,20 @@ if stale_tables:
     print(f"\n  🗑  v1 tables still present (drop them): {sorted(stale_tables)}")
     ok = False
 
-# ─── RPC: search_context ──────────────────────────────────────────────────────
-rpc_url = f"{url.rstrip('/')}/rest/v1/rpc/search_context"
-zero_vec = [0.0] * 1536
+# ─── RPC: search_project ──────────────────────────────────────────────────────
+rpc_url = f"{url.rstrip('/')}/rest/v1/rpc/search_project"
 rpc_r = httpx.post(
     rpc_url,
     headers={**headers, "Content-Type": "application/json"},
     json={
         "p_project_id": "00000000-0000-0000-0000-000000000000",
-        "q_emb": zero_vec,
+        "q_emb": [1.0] * 1536,
+        "q_text": "test",
         "p_limit": 1,
     },
     timeout=10,
 )
-print(f"\nPOST /rpc/search_context  →  {rpc_r.status_code}")
+print(f"\nPOST /rpc/search_project  →  {rpc_r.status_code}")
 if rpc_r.status_code == 200:
     print(f"  ✅ RPC reachable (returned {len(rpc_r.json())} rows)")
 else:

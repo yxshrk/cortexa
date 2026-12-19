@@ -1,6 +1,6 @@
 # `data/` — demo seed data
 
-Hand-curated demo data for the Project Brain Supabase schema. Loading this
+Hand-curated demo data for the Cortexa schema. Loading this
 populates every table the frontend renders so you can see the full pipeline
 without running `/ingest/hyperspell` or `/plan/generate`.
 
@@ -42,7 +42,7 @@ The seeded data shows:
 - **18 `project_context` rows** spread across slack/drive/notion/gmail: bug reports, design specs, RFCs, customer escalations, vendor alerts, stale-PR bot pings.
 - **1 `knowledge_document`** (week of 2026-05-04) with 5 themes, 6 decisions, 3 blockers, 4 open questions, and full traceability arrays back to the source meeting notes and context rows.
 - **3 `plan_items`** — one per category (`bug_fix` / `new_feature` / `maintenance`) — each with made-up `code_refs`.
-- **9 `generated_actions`** — Linear ticket + GitHub PR + Devin handoff for each plan item (3 × 3). The Safari Linear ticket is `status="executed"` with a real-looking `external_url`; the rest are `status="draft"`.
+- **9 `generated_actions`** — Linear ticket + GitHub PR + Devin handoff for each plan item (3 × 3). All are drafts.
 - **1 `generation_run`** (`status="ready"`) so the Knowledge Doc tab's header pill renders correctly.
 
 ## Files
@@ -63,10 +63,9 @@ The seeded data shows:
 ## Design choices, called out
 
 - **UUIDs are hand-picked and stable** (e.g. `aaaa0001-0001-…` for meetings, `nnnn…` for notes, `cccc…` for context, `kkkk…` for knowledge docs, `pppp…` for plan items, `gggg…` for generated actions, `rrrr…` for generation runs). This makes cross-table FKs readable and re-runs idempotent.
-- **`embedding vector(1536)` columns are `null`** in every seed row. Inlining 1536-float arrays for ~40 rows would bloat these files for no demo benefit. The backend's `/ingest/hyperspell` and `/context/query` flows backfill embeddings on the fly, and the frontend's `✓ embedded` badge will light up on rows the backend has touched. If you specifically want some rows to look "embedded" before the backend runs, swap in any 1536-element array of small floats — Supabase pgvector accepts JSON arrays directly.
+- **Nothing is embedded.** `seed.py` splits the documents into passages, so search finds them by their words. Meeting notes are embedded the first time the project is searched.
 - **The `code_refs` on the 3 `plan_items` are fiction.** A live `/plan/generate` run suggests files from the project's linked repository, or none if no repository is linked.
 - **`generation_runs.status = 'ready'`** so the header status pill on the Knowledge Doc tab settles to "ready" instead of spinning.
-- **`generated_actions[0]` is `executed`** with a fake Linear URL, so the Actions tab shows at least one card in the executed state — useful for a demo that wants to show before/after on action execution.
 
 ## Re-seeding while developing the frontend
 
@@ -80,10 +79,10 @@ app schema has been re-migrated.
 
 ## Caveats
 
+- Don't connect Slack, Drive or Notion to a seeded project: a sync removes documents that the connected account doesn't have.
 - `seed.py` uses the **service-role** key, which bypasses RLS. Never run it
   from the browser or commit the key.
 - `meetings.id` field on the live row (`aaaa0001-0001-…-000000000006`,
   `status='live'`) is what `<VoiceAgent meetingId={…} />` should mount against
   during the demo.
-- The seed assumes the v2 schema from `supabase/migration_to_v2.sql` is
-  already applied. If you see FK or enum errors, run that migration first.
+- Apply `supabase/migration_to_v2.sql` and everything in `supabase/migrations/` first.
