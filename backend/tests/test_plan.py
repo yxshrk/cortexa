@@ -143,7 +143,7 @@ def _run(sb, monkeypatch, fail_stage=None):
     )
     asyncio.run(
         plan._run_pipeline_safe(
-            project_id="p1", run_id="r1", week_start=monday, week_end=sunday,
+            project_id="p1", user_id="u1", run_id="r1", week_start=monday, week_end=sunday,
         )
     )
     return next(r for r in sb.tables["generation_runs"] if r["id"] == "r1")
@@ -204,7 +204,7 @@ def test_hung_pipeline_is_stopped_and_marked_error(sb, monkeypatch):
     sb.tables["generation_runs"] = [{"id": "r1", "project_id": "p1", "status": "running", "progress": []}]
     asyncio.run(
         plan._run_pipeline_safe(
-            project_id="p1", run_id="r1", week_start=monday, week_end=sunday,
+            project_id="p1", user_id="u1", run_id="r1", week_start=monday, week_end=sunday,
         )
     )
     run = sb.tables["generation_runs"][0]
@@ -239,10 +239,32 @@ def test_items_are_linked_to_the_conversations_they_came_from(sb, monkeypatch):
     assert links == [(item, None, "c1"), (item, "n1", None)]  # invented and repeated labels are dropped
 
 
+def link_repository(sb):
+    sb.tables["project_repositories"] = [{"project_id": "p1", "installation_id": 7, "repo_id": 42}]
+    sb.tables["github_accounts"] = [{"user_id": "u1", "github_user_id": 99, "login": "octocat"}]
+
+
+@pytest.mark.parametrize("reason", ["no account", "no access", "renamed login"])
+def test_planning_never_reads_a_repository_its_user_cannot_access(sb, monkeypatch, reason):
+    gh = FakeGitHub({"app/login.py": "def login():\n    pass\n"})
+    monkeypatch.setattr(plan, "get_github_app", gh.app)
+    link_repository(sb)
+    if reason == "no account":
+        sb.tables["github_accounts"][0]["user_id"] = "someone-else"
+    elif reason == "no access":
+        gh.permission = "read"
+    else:
+        gh.permission_user_id = 12345
+    run = _run(sb, monkeypatch)
+    assert run["status"] == "ready" and any("No file suggestions" in e["message"] for e in run["progress"])
+    assert not sb.tables["plan_items"][0]["code_refs"] and github_payload(sb)["files_to_touch"] == []
+    assert not any("/tarball" in path or "/git/" in path for _, path, _ in gh.log)
+
+
 def test_file_suggestions_come_from_the_linked_repository(sb, monkeypatch):
     gh = FakeGitHub({"app/login.py": "def login():\n    pass  # secret sauce\n", "app/other.py": "x = 1\n"})
     monkeypatch.setattr(plan, "get_github_app", gh.app)
-    sb.tables["project_repositories"] = [{"project_id": "p1", "installation_id": 7, "repo_id": 42}]
+    link_repository(sb)
     _run(sb, monkeypatch)
     assert sb.tables["plan_items"][0]["code_refs"] == [{"path": "app/login.py", "lines": "1-2", "symbol": "login"}]
     assert github_payload(sb)["files_to_touch"] == ["app/login.py"]  # the invented path is gone
@@ -256,7 +278,7 @@ def test_plan_survives_an_unreadable_repository(sb, monkeypatch, problem):
     if problem == "truncated":
         monkeypatch.setattr(fakes, "make_tarball", lambda _files: gzip.compress(b"x" * 9000)[:30])
     monkeypatch.setattr(plan, "get_github_app", gh.app)
-    sb.tables["project_repositories"] = [{"project_id": "p1", "installation_id": 7, "repo_id": 42}]
+    link_repository(sb)
     run = _run(sb, monkeypatch)
     assert run["status"] == "ready" and any("No file suggestions" in e["message"] for e in run["progress"])
     assert github_payload(sb)["files_to_touch"] == []

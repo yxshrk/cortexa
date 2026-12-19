@@ -160,6 +160,7 @@ async def generate_plan(
     bg.add_task(
         _run_pipeline_safe,
         project_id=body.projectId,
+        user_id=user.id,
         run_id=run_id,
         week_start=week_start,
         week_end=week_end,
@@ -175,6 +176,7 @@ async def generate_plan(
 async def _run_pipeline_safe(
     *,
     project_id: str,
+    user_id: str,
     run_id: str,
     week_start: date,
     week_end: date,
@@ -192,6 +194,7 @@ async def _run_pipeline_safe(
             _run_pipeline(
                 sb=sb,
                 project_id=project_id,
+                user_id=user_id,
                 run_id=run_id,
                 week_start=week_start,
                 week_end=week_end,
@@ -214,6 +217,7 @@ async def _run_pipeline(
     *,
     sb: Client,
     project_id: str,
+    user_id: str,
     run_id: str,
     week_start: date,
     week_end: date,
@@ -286,7 +290,7 @@ async def _run_pipeline(
         notes, context, shown={*synthesis.note_ids, *synthesis.context_ids}
     )
     plan_items = await categorizer.categorize(doc, sources, emit=emit)
-    repo = await _load_repository(sb, project_id, emit)
+    repo = await _load_repository(sb, project_id, user_id, emit)
 
     # Both LLM stages succeeded. Only now overwrite this week's document, so a
     # re-run that fails above leaves the last good document and plan untouched.
@@ -329,11 +333,11 @@ async def _run_pipeline(
     )
 
 
-async def _load_repository(sb: Client, project_id: str, emit: EmitFn) -> Workspace | None:
+async def _load_repository(sb: Client, project_id: str, user_id: str, emit: EmitFn) -> Workspace | None:
     """The linked repository, for file suggestions. The plan is still useful
     without them, so a failure is reported and skipped."""
     try:
-        return await code_refs.load(sb, get_github_app(), project_id)
+        return await code_refs.load(sb, get_github_app(), project_id, user_id)
     except GitHubError as e:
         log.warning("project %s: no file suggestions: %s", project_id, e)
         reason = str(e)

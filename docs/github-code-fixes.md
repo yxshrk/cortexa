@@ -57,7 +57,7 @@ sequenceDiagram
 
 **Public repositories get less text.** Tasks are drafted from internal discussion, so in a public repository the PR leaves out the original task, and the UI warns when one is linked. Claude's own summary is still published, and it is told not to quote people.
 
-**File suggestions contain no source code.** They are stored with the plan and sent to OpenAI when drafting, and a project's members don't all have access to its repository. Only paths and symbol names are kept.
+**File suggestions contain no source code.** They are stored with the plan and sent to OpenAI when drafting, and a project's members don't all have access to its repository. Only paths and symbol names are kept, and only when the person generating the plan can push to the repository themselves. Everyone in the project can then see those names.
 
 **The code graph is rebuilt for every fix, not stored.** It comes from parsing the exact commit being edited, so it can't be out of date. It takes 5 to 10 seconds for a repository of Django's size, against minutes for a fix. A graph database would add a system to run and a copy to keep in sync.
 
