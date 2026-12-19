@@ -20,7 +20,7 @@ sequenceDiagram
     W->>C: conversation + tool results
     C-->>W: list / search / read / outline / find_usages / edit / create
   end
-  W->>W: do the edits parse? did they break an import?
+  W->>W: do the edits parse? did they break another file?
   W->>GH: commit to cortexa/<action id>-…, open a draft PR
   loop until the checks pass, at most 2 corrections
     W->>GH: how are the checks doing?
@@ -35,7 +35,7 @@ sequenceDiagram
 | The two stages: write, follow the checks | [`services/code_fix.py`](../backend/services/code_fix.py) |
 | Claude's loop and tools | [`services/code_agent.py`](../backend/services/code_agent.py) |
 | In-memory repository and write rules | [`services/workspace.py`](../backend/services/workspace.py) |
-| What uses what | [`services/code_graph.py`](../backend/services/code_graph.py) |
+| What uses what ([how it works](code-map.md)) | [`services/code_graph.py`](../backend/services/code_graph.py) |
 | GitHub App client | [`services/github_app.py`](../backend/services/github_app.py) |
 | Connecting and linking | [`routers/github.py`](../backend/routers/github.py) |
 
@@ -44,7 +44,7 @@ sequenceDiagram
 1. **The repository and branch are fixed by the backend**, never by the model.
 2. **The plan suggests up to 3 files**, by matching the item's words against every file's text, path and definitions ([measured](../backend/README.md#accuracy-tests)). Claude is told they may be wrong.
 3. **Claude explores.** `search_code` finds text. `find_usages` answers "who depends on this?", following imports, aliases and re-exports, so a changed function's callers get updated too.
-4. **The backend checks the result.** Python or JSON that doesn't parse is always sent back. A broken import, or TypeScript the parser rejects, is sent back once; if Claude insists, it is listed in the PR for the reviewer.
+4. **The backend checks the result.** Python or JSON that doesn't parse is always sent back. A use of a name that no longer exists, or TypeScript the parser rejects, is sent back once; if Claude insists, it is listed in the PR for the reviewer.
 5. **The repository's CI has the last word**, and a failure goes back to Claude.
 
 ## Decisions
@@ -59,7 +59,7 @@ sequenceDiagram
 
 **File suggestions contain no source code.** They are stored with the plan and sent to OpenAI when drafting, and a project's members don't all have access to its repository. Only paths and symbol names are kept, and only when the person generating the plan can push to the repository themselves. Everyone in the project can then see those names.
 
-**The code graph is rebuilt for every fix, not stored.** It comes from parsing the exact commit being edited, so it can't be out of date. It takes 5 to 10 seconds for a repository of Django's size, against minutes for a fix. A graph database would add a system to run and a copy to keep in sync.
+**The code graph is rebuilt for every fix, not stored.** It comes from parsing the exact commit being edited, so it can't be out of date. It takes 5 to 10 seconds for a repository of Django's size, against minutes for a fix. A graph database would add a system to run and a copy to keep in sync ([more](code-map.md)).
 
 **A person always wins.** If anyone else pushes to the branch, or closes the PR, Claude stops. Corrections are never force-pushed.
 
@@ -75,7 +75,7 @@ sequenceDiagram
 - **Fixes cost money.** By default one fix stops at $3 including its corrections, and a user at $15 in 24 hours, counting unfinished fixes in full. The amounts are estimates from token counts and a fix can pass its limit by one reply, so also set a limit in the Claude Console. Plans and voice sessions have no limit: on a public deployment, turn off **Allow new users to sign up** in Supabase.
 - If a worker dies while Claude is writing, the next one starts that step again, and what was spent still counts.
 - The checks are polled every 45 seconds, for up to an hour after each push. GitHub webhooks would be quicker but need a public address.
-- The code graph covers Python, TypeScript and JavaScript. It doesn't see names built from strings or HTTP calls between services.
+- The code graph covers Python, TypeScript and JavaScript, and its breakage check doesn't cover methods ([all limits](code-map.md#limits)).
 - One repository per project. Files over 1 MB, binaries, symlinks and submodules are invisible to Claude; very large repositories are refused.
 - If GitHub has no draft PRs for the repository (private, free plan), a normal PR titled `[Draft] …` is opened.
 - If Claude's safety system declines a step, the API may finish it with a different Claude model (`fallbacks` in `code_agent.py`). Tool calls from the interrupted part are not run.
