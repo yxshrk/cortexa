@@ -1,28 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { apiFetch, FASTAPI_URL } from "@/lib/api";
+import { apiJson, describeFailure, type Failure } from "@/lib/api";
+import { ApiError } from "@/lib/http";
 
 type State =
   | { kind: "working"; msg: string }
-  | { kind: "error"; headline: string; detail: string; hint: string | null };
-
-function extractDetail(text: string): string {
-  if (!text) return "";
-  try {
-    const parsed = JSON.parse(text);
-    if (typeof parsed === "string") return parsed;
-    if (parsed && typeof parsed === "object") {
-      const detail = (parsed as { detail?: unknown }).detail;
-      if (typeof detail === "string") return detail;
-      if (detail && typeof detail === "object")
-        return (detail as { message?: string }).message ?? JSON.stringify(detail);
-    }
-  } catch {
-    /* not JSON */
-  }
-  return text.slice(0, 240);
-}
+  | { kind: "error"; failure: Failure };
 
 export default function ConnectReturnPage() {
   const [state, setState] = useState<State>({ kind: "working", msg: "Finishing connection…" });
@@ -48,34 +32,13 @@ export default function ConnectReturnPage() {
       }
 
       try {
-        const r = await apiFetch("/ingest/hyperspell", {
-          method: "POST",
-          body: JSON.stringify({ projectId }),
-        });
-        if (!r.ok) {
-          const text = await r.text().catch(() => "");
-          const detail = extractDetail(text) || r.statusText;
-          const headline =
-            r.status === 401
-              ? "You're signed out"
-              : r.status >= 500
-                ? "Backend error during ingest"
-                : `Ingest failed (${r.status})`;
-          const hint =
-            r.status === 401
-              ? "Sign in again, then reconnect."
-              : null;
-          setState({ kind: "error", headline, detail, hint });
+        await apiJson("/ingest/hyperspell", { method: "POST", body: JSON.stringify({ projectId }) });
+      } catch (e) {
+        // 409: a sync is already running, so there's nothing to start.
+        if (!(e instanceof ApiError && e.status === 409)) {
+          setState({ kind: "error", failure: describeFailure(e, "Sync") });
           return;
         }
-      } catch (e) {
-        setState({
-          kind: "error",
-          headline: "Couldn't reach backend",
-          detail: e instanceof Error ? e.message : String(e),
-          hint: `Is FASTAPI_URL (${FASTAPI_URL}) reachable?`,
-        });
-        return;
       }
       window.location.href = `/projects/${projectId}?just_connected=${encodeURIComponent(source ?? "")}`;
     })();
@@ -94,9 +57,9 @@ export default function ConnectReturnPage() {
         {state.kind === "error" && (
           <>
             <div className="text-2xl mb-2">⚠️</div>
-            <div className="text-rose-700 font-medium">{state.headline}</div>
-            <div className="text-xs text-ink-600 mt-2 break-words">{state.detail}</div>
-            {state.hint && <div className="text-xs text-ink-400 mt-2">{state.hint}</div>}
+            <div className="text-rose-700 font-medium">{state.failure.headline}</div>
+            <div className="text-xs text-ink-600 mt-2 break-words">{state.failure.message}</div>
+            {state.failure.hint && <div className="text-xs text-ink-400 mt-2">{state.failure.hint}</div>}
           </>
         )}
       </div>

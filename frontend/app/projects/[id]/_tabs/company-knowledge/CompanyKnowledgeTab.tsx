@@ -1,8 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import ConnectorsTab from "./ConnectorsTab";
-import MeetingNotesPanel from "./_panels/MeetingNotesPanel";
+import ConnectorsTab from "../connectors/ConnectorsTab";
+import MeetingNotesPanel from "./MeetingNotesPanel";
 
 type SubMode = "connectors" | "meetings";
 
@@ -62,7 +62,7 @@ export default function CompanyKnowledgeTab({ projectId }: { projectId: string }
       </section>
 
       {mode === "connectors" && <ConnectorsTab projectId={projectId} />}
-      {mode === "meetings"   && <MeetingNotesPanel projectId={projectId} />}
+      {mode === "meetings" && <MeetingNotesPanel projectId={projectId} />}
     </div>
   );
 }
