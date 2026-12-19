@@ -6,8 +6,8 @@ For each item we ask the model to propose at most one of each action type:
   - devin_handoff  — payload: { task, files[], acceptance_criteria }
 
 The returned dicts go straight into the ``payload`` jsonb column with
-``status='draft'``; services/executors.py consumes them only when a human
-calls POST /actions/{id}/execute. A failure here is per-item and non-fatal:
+``status='draft'``. The GitHub one can be run with POST /actions/{id}/execute;
+the other two are for copying. A failure here is per-item and non-fatal:
 the item is kept with no drafts and the run continues.
 """
 from __future__ import annotations

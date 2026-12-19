@@ -284,7 +284,7 @@ def test_breaking_another_file_is_caught_and_an_overruled_warning_is_shown(execu
     rename = ("edit_file", {"path": "app/login.py", "old_text": "def go", "new_text": "def start"})
     claude = FakeClaude([rename], [DONE], [DONE])
     execute(claude)
-    assert "app/views.py:1 imports 'go'" in claude.tool_results(2)[0]["content"]
+    assert "app/views.py:1 uses 'go'" in claude.tool_results(2)[0]["content"]
     assert "Please check" in gh.pulls[0]["body"] and "app/views.py:1" in gh.pulls[0]["body"]
 
 

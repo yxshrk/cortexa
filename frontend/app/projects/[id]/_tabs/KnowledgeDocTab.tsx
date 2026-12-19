@@ -241,8 +241,8 @@ export default function KnowledgeDocTab({ projectId }: { projectId: string }) {
               : `Week of ${new Date().toLocaleDateString()}`}
           </h2>
           <p className="text-[12px] text-ink-500 mt-1 leading-relaxed">
-            Pulls every <code>project_context</code> + <code>meeting_notes</code> row, runs synthesis +
-            categorization, writes <code>knowledge_documents</code> and <code>plan_items</code>.
+            Reads the meeting notes and documents of the last seven days, sums them up, and drafts the
+            work that follows. Generating again replaces this week&apos;s plan.
           </p>
         </div>
         <button

@@ -1,6 +1,7 @@
 """Hyperspell connect flow: mint OAuth URLs and report per-source status."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Literal
@@ -133,7 +134,7 @@ async def list_integrations(
 ) -> dict:
     """Wraps `client.integrations.list()`. Returns Hyperspell's full catalog
     so the frontend can surface new connectors as Hyperspell adds them."""
-    project = access.require_project(sb, user, projectId)
+    project = await asyncio.to_thread(access.require_project, sb, user, projectId)
     user_id = project.get("hyperspell_user_id") or f"pri-{projectId}"
     try:
         return await hyperspell.list_integrations(user_id)
@@ -163,7 +164,7 @@ async def revoke_connection(
     """
     if body.source == "github":
         raise HTTPException(400, "GitHub disconnects through DELETE /github/account")
-    project = access.require_project(sb, user, body.projectId)
+    project = await asyncio.to_thread(access.require_project, sb, user, body.projectId)
     user_id = project.get("hyperspell_user_id")
     if not user_id:
         raise HTTPException(400, "project has no hyperspell_user_id; nothing to revoke")

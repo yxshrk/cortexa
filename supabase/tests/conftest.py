@@ -10,54 +10,20 @@ DATABASE_URL is unset.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 psycopg = pytest.importorskip("psycopg")
 URL = os.environ.get("DATABASE_URL")
-SUPABASE = Path(__file__).resolve().parent.parent
-RERUNNABLE_FROM = "20261218"  # older migrations were written to run once
-
-# The parts of a Supabase project the migrations rely on.
-SUPABASE_STUB = """
-do $$ begin create role anon;          exception when duplicate_object then null; end $$;
-do $$ begin create role authenticated; exception when duplicate_object then null; end $$;
-do $$ begin create role service_role bypassrls; exception when duplicate_object then null; end $$;
-create schema if not exists auth;
-create schema if not exists extensions;
-grant usage on schema auth, public to anon, authenticated, service_role;
-create table if not exists auth.users (id uuid primary key);
-create or replace function auth.uid() returns uuid language sql stable
-  as $f$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $f$;
-drop publication if exists supabase_realtime;
-create publication supabase_realtime;
-"""
 
 @pytest.fixture(scope="module")
 def db():
     if not URL:
         pytest.skip("DATABASE_URL not set")
-    name = f"cortexa_test_{uuid4().hex}"
-    with psycopg.connect(URL, autocommit=True) as admin:
-        admin.execute(f"create database {name}")
-        try:
-            yield from _migrated(name)
-        finally:
-            admin.execute(f"drop database {name} with (force)")
+    from scratch_db import scratch_db
 
-
-def _migrated(name):
-    with psycopg.connect(URL, dbname=name, autocommit=True) as conn:
-        conn.execute(SUPABASE_STUB)
-        conn.execute((SUPABASE / "migration_to_v2.sql").read_text())
-        migrations = sorted((SUPABASE / "migrations").glob("*.sql"))
-        for path in migrations:
-            conn.execute(path.read_text())
-        for path in migrations:
-            if path.name >= RERUNNABLE_FROM:
-                conn.execute(path.read_text())
+    with scratch_db(URL) as conn:
         yield conn
 
 

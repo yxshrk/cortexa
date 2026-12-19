@@ -9,10 +9,13 @@ meeting_note embedding backfill, a service-role repair step that doesn't change
 the response contract.
 
 Latency budget for /context/query (it runs while people are talking):
-  * local pgvector search (search_context RPC) always answers;
-  * Hyperspell live search runs concurrently and gets HYPERSPELL_TIMEOUT_S;
-    if it's late or errors we answer with local results only;
-  * results are cached for QUERY_CACHE_TTL_S because meetings circle a topic.
+  * our own search (the search_project SQL function) ranks by meaning and by
+    shared words. If OpenAI can't embed the query, it ranks by words alone;
+  * Hyperspell's live search runs at the same time and gets HYPERSPELL_TIMEOUT_S;
+    if it's late or fails, the answer goes out without it;
+  * complete answers are cached for QUERY_CACHE_TTL_S because meetings circle a
+    topic. Partial ones aren't, and if nothing could be searched the answer is a
+    503, so "search is down" never looks like "nothing found".
 
 Frozen response shapes
 ----------------------
@@ -36,10 +39,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from supabase import Client
 
@@ -61,6 +65,7 @@ BRIEFING_CACHE_TTL_S = 60 * 60 * 6  # 6h — briefing is intentionally cheap
 CACHE_MAX_ENTRIES = 512  # per cache, per process
 DEFAULT_K = 6
 MAX_K = 24
+RRF_K = 60  # as in search_project
 BACKFILL_LIMIT_PER_QUERY = 25
 # The embedding repair is opportunistic; never let it hold the live answer.
 BACKFILL_BUDGET_S = 2.0
@@ -123,47 +128,45 @@ async def context_query(
     if cached is not None:
         return [ContextItem(**row) for row in cached]
 
-    local_rows, hs_rows = await asyncio.gather(
+    local, live = await asyncio.gather(
         _search_local(sb, body.projectId, body.query, body.k),
         _search_hyperspell(project.get("hyperspell_user_id"), body.query, body.k),
     )
+    if local.rows is None and not live:
+        raise HTTPException(503, "search is unavailable right now")
+    rows = _merge(local.rows or [], live, body.k)
+    if local.complete:
+        _cache_put(_query_cache, cache_key, rows, QUERY_CACHE_TTL_S, now)
+    return [ContextItem(**row) for row in rows]
 
-    enriched_local = await asyncio.to_thread(_enrich_meeting_rows, sb, local_rows)
-    reranked = _hybrid_rerank(enriched_local + hs_rows, body.query)
-    public_rows = [_public_context_row(row) for row in _dedupe_and_sort(reranked, body.k)]
-    _cache_put(_query_cache, cache_key, public_rows, QUERY_CACHE_TTL_S, now)
-    return [ContextItem(**row) for row in public_rows]
+
+@dataclass(frozen=True)
+class LocalSearch:
+    rows: list[dict[str, Any]] | None  # None: the database couldn't be searched
+    complete: bool  # False if the query couldn't be embedded, so only words were matched
 
 
-async def _search_local(
-    sb: Client, project_id: str, query: str, k: int
-) -> list[dict[str, Any]]:
-    """pgvector search over meeting_notes + project_context. Never raises."""
+async def _search_local(sb: Client, project_id: str, query: str, k: int) -> LocalSearch:
+    vector, _ = await asyncio.gather(
+        _embed(query),
+        # Repair notes that arrived without embeddings while the query is embedded.
+        _bounded_backfill(sb, project_id),
+    )
+    params = {"p_project_id": project_id, "q_emb": vector, "q_text": query, "p_limit": k}
     try:
-        # Repair notes that arrived without embeddings so they're searchable,
-        # while the query itself is being embedded.
-        q_vec, _ = await asyncio.gather(
-            embeddings.embed_one(query),
-            _bounded_backfill(sb, project_id),
-        )
-        rows = await asyncio.to_thread(_local_search, sb, project_id, q_vec, k)
+        result = await asyncio.to_thread(sb.rpc("search_project", params).execute)
     except Exception as e:  # noqa: BLE001
-        log.warning("/context/query: local search failed: %s", e)
-        return []
-    return [
-        {
-            "origin": "local",
-            "source": _normalize_source(str(row.get("source") or "")),
-            "id": str(row.get("id") or ""),
-            "title": row.get("title"),
-            "snippet": row.get("snippet"),
-            "ref_url": row.get("ref_url"),
-            "ts": _iso(row.get("ts")),
-            "score": _normalize_score(row.get("score")),
-            "_raw_score": _normalize_score(row.get("score")),
-        }
-        for row in rows
-    ]
+        log.warning("/context/query: search failed: %s", e)
+        return LocalSearch(None, complete=False)
+    return LocalSearch(result.data or [], complete=vector is not None)
+
+
+async def _embed(query: str) -> list[float] | None:
+    try:
+        return await embeddings.embed_one(query)
+    except Exception as e:  # noqa: BLE001
+        log.warning("/context/query: embedding failed, matching words only: %s", e)
+        return None
 
 
 async def _bounded_backfill(sb: Client, project_id: str) -> None:
@@ -180,8 +183,8 @@ async def _bounded_backfill(sb: Client, project_id: str) -> None:
 
 async def _search_hyperspell(
     hyperspell_user_id: str | None, query: str, k: int
-) -> list[dict[str, Any]]:
-    """Best-effort live Hyperspell search with a hard timeout. Never raises.
+) -> list[hyperspell.SearchHit]:
+    """Best-effort live search with a hard timeout. Never raises.
 
     The SDK is synchronous and runs in a worker thread; wait_for stops waiting
     after the timeout but can't cancel the thread itself.
@@ -189,213 +192,43 @@ async def _search_hyperspell(
     if not hyperspell_user_id:
         return []
     try:
-        res = await asyncio.wait_for(
-            hyperspell.search_with_answer(
-                hyperspell_user_id=hyperspell_user_id,
-                query=query,
-                hs_sources=None,
-                answer=False,
-                max_results=max(1, k // 2),
+        return await asyncio.wait_for(
+            hyperspell.live_search(
+                hyperspell_user_id=hyperspell_user_id, query=query, max_results=max(1, k // 2)
             ),
             timeout=HYPERSPELL_TIMEOUT_S,
         )
     except TimeoutError:
         log.info("/context/query: hyperspell timeout (%.2fs)", HYPERSPELL_TIMEOUT_S)
-        return []
     except Exception as e:  # noqa: BLE001
         log.warning("/context/query: hyperspell failed: %s", e)
-        return []
-    rows = []
-    for h in res.hits:
-        score = _normalize_score(h.score)
-        rows.append(
-            {
-                "origin": "hyperspell",
-                "source": _normalize_source(h.source or ""),
-                "id": h.resource_id or "",
-                "title": h.title,
-                "snippet": h.title,
-                "ref_url": h.ref_url,
-                "ts": None,
-                "score": score,
-                "_raw_score": score,
-            }
+    return []
+
+
+def _merge(local: list[dict[str, Any]], live: list[hyperspell.SearchHit], k: int) -> list[dict[str, Any]]:
+    """Add Hyperspell's list to the two that search_project already merged, with
+    the same rule: a result scores 1/(60 + its place) in each list it is in."""
+    ranked: dict[str, tuple[float, dict[str, Any]]] = {}
+    for row in local:
+        title = row["title"] or (row["note_type"] or "").replace("_", " ").capitalize() or None
+        ranked[row["external_id"] or row["id"]] = (
+            row["rank_score"],
+            {"origin": "local", **{f: row[f] for f in ("source", "id", "snippet", "ref_url", "ts", "score")},
+             "title": title},
         )
-    return rows
-
-
-def _local_search(
-    sb: Client, project_id: str, q_vec: list[float], k: int
-) -> list[dict[str, Any]]:
-    r = sb.rpc(
-        "search_context",
-        {"p_project_id": project_id, "q_emb": q_vec, "p_limit": k},
-    ).execute()
-    return r.data or []
-
-
-def _dedupe_and_sort(rows: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
-    """Dedupe by ref_url (when set) else by id; sort by rank score."""
-    seen: set[str] = set()
-    out: list[dict[str, Any]] = []
-    # First sort so the highest-ranked duplicate wins.
-    rows = sorted(
-        rows,
-        key=lambda r: (
-            r.get("_rank_score") is None and r.get("score") is None,
-            -((r.get("_rank_score") if r.get("_rank_score") is not None else r.get("score")) or 0.0),
-        ),
-    )
-    for row in rows:
-        key = row.get("ref_url") or f"{row.get('origin')}:{row.get('id')}"
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(row)
-        if len(out) >= k:
-            break
-    return out
-
-
-def _normalize_source(source: str) -> str:
-    source = (source or "").strip().lower()
-    return {
-        "google_drive": "drive",
-        "google_mail": "gmail",
-    }.get(source, source)
-
-
-def _normalize_score(score: Any) -> float | None:
-    if score is None:
-        return None
-    try:
-        v = float(score)
-    except (TypeError, ValueError):
-        return None
-    return max(0.0, min(1.0, v))
-
-
-def _hybrid_rerank(rows: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
-    """Blend semantic score + lexical overlap + recency + source/type priors."""
-    terms = [t for t in query.lower().split() if len(t) >= 2]
-    for row in rows:
-        haystack = f"{row.get('title') or ''} {row.get('snippet') or ''}".lower()
-        semantic = row.get("_raw_score")
-        if semantic is None:
-            semantic = row.get("score") or 0.0
-        lexical_hits = sum(1 for t in terms if t in haystack) if terms else 0
-        lexical = (lexical_hits / max(1, len(terms))) if terms else 0.0
-        recency = _recency_signal(row.get("ts"))
-        source_prior = _source_prior(row.get("source") or "", row.get("origin") or "")
-        meeting_type_bonus = _meeting_type_prior(row.get("_meeting_type"))
-        final = (
-            (0.65 * semantic)
-            + (0.22 * lexical)
-            + (0.08 * recency)
-            + source_prior
-            + meeting_type_bonus
-        )
-        # Preserve public `score` as raw semantic similarity for compatibility;
-        # use blended score only for ranking.
-        row["_rank_score"] = _normalize_score(final)
-    rows.sort(
-        key=lambda r: (
-            r.get("_rank_score") is None and r.get("score") is None,
-            -((r.get("_rank_score") if r.get("_rank_score") is not None else r.get("score")) or 0.0),
-        ),
-    )
-    return rows
-
-
-def _public_context_row(row: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in row.items() if not k.startswith("_")}
-
-
-def _enrich_meeting_rows(sb: Client, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    meeting_ids = [r.get("id") for r in rows if r.get("source") == "meeting" and r.get("id")]
-    if not meeting_ids:
-        return rows
-    # PostgREST encodes .in_(...) into a URL query param (`id=in.(uuid,uuid,…)`)
-    # which has an implicit length cap (~2KB across most Supabase proxies). 36-char
-    # UUIDs at ~40B encoded each blow past that around ~50 ids. Chunk to be safe.
-    type_by_id: dict[str, Any] = {}
-    BATCH = 50
-    try:
-        for i in range(0, len(meeting_ids), BATCH):
-            batch = meeting_ids[i : i + BATCH]
-            r = (
-                sb.table("meeting_notes")
-                .select("id,type")
-                .in_("id", batch)
-                .execute()
+    for place, hit in enumerate(live, 1):
+        points = 1 / (RRF_K + place)
+        if hit.resource_id in ranked:  # the same document: keep our matching passage
+            score, row = ranked[hit.resource_id]
+            ranked[hit.resource_id] = (score + points, row)
+        else:
+            ranked[hit.resource_id] = (
+                points,
+                {"origin": "hyperspell", "source": hit.source, "id": hit.resource_id, "title": hit.title,
+                 "snippet": hit.snippet, "ref_url": hit.ref_url, "ts": None, "score": None},
             )
-            for x in r.data or []:
-                type_by_id[str(x.get("id"))] = x.get("type")
-    except Exception as e:  # noqa: BLE001
-        log.warning("/context/query: meeting enrichment failed: %s", e)
-        return rows
-
-    for row in rows:
-        if row.get("source") != "meeting":
-            continue
-        meeting_type = type_by_id.get(str(row.get("id")))
-        if not meeting_type:
-            continue
-        row["_meeting_type"] = meeting_type
-        if meeting_type == "decision":
-            row["title"] = row.get("title") or "Decision"
-        elif meeting_type == "blocker":
-            row["title"] = row.get("title") or "Blocker"
-    return rows
-
-
-def _source_prior(source: str, origin: str) -> float:
-    if source == "meeting":
-        return 0.04
-    if source in {"drive", "notion"}:
-        return 0.02
-    if source == "slack":
-        return 0.015
-    if origin == "hyperspell":
-        return 0.0
-    return 0.01
-
-
-def _meeting_type_prior(meeting_type: Any) -> float:
-    if meeting_type == "decision":
-        return 0.06
-    if meeting_type == "blocker":
-        return 0.05
-    if meeting_type == "action_item":
-        return 0.03
-    return 0.0
-
-
-def _recency_signal(ts: Any) -> float:
-    if not ts:
-        return 0.0
-    try:
-        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-    except ValueError:
-        return 0.0
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    age_h = max(0.0, (datetime.now(UTC) - dt).total_seconds() / 3600.0)
-    if age_h <= 24:
-        return 1.0
-    if age_h <= 72:
-        return 0.7
-    if age_h <= 24 * 7:
-        return 0.4
-    return 0.15
-
-
-def _iso(value: Any) -> str | None:
-    if value is None:
-        return None
-    if hasattr(value, "isoformat"):
-        return value.isoformat()
-    return str(value)
+    best = sorted(ranked.values(), key=lambda r: -r[0])[:k]
+    return [row for _, row in best]
 
 
 # ─── /context/briefing ────────────────────────────────────────────────────────
@@ -417,6 +250,10 @@ async def context_briefing(
     if cached is not None:
         return cached
 
-    briefing = await asyncio.to_thread(briefing_builder.build_briefing, sb, projectId)
+    try:
+        briefing = await asyncio.to_thread(briefing_builder.build_briefing, sb, projectId)
+    except Exception as e:  # don't cache an empty briefing for the rest of the day
+        log.exception("briefing failed")
+        raise HTTPException(503, "the briefing is unavailable right now") from e
     _cache_put(_briefing_cache, cache_key, briefing, BRIEFING_CACHE_TTL_S, now)
     return briefing

@@ -10,25 +10,25 @@ Cheap heuristics over the last 7 days of ``meeting_notes`` and
                         sorted by source_updated_at desc
   * ``people``        — distinct authors across both sources
 
-Everything is best-effort; missing inputs return empty arrays rather than 500.
-The caller wraps this in a per-(project, day) cache so we don't recompute
+Missing inputs give empty arrays; a database error is raised. The caller wraps this in a per-(project, day) cache so we don't recompute
 constantly.
 """
 from __future__ import annotations
 
-import logging
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from supabase import Client
 
-log = logging.getLogger(__name__)
-
 LOOKBACK_DAYS = 7
 MAX_THEMES = 8
 MAX_ACTIVE_FILES = 12
 MAX_PEOPLE = 12
+
+
+def _select(query: Any) -> list[dict[str, Any]]:
+    return query.execute().data or []
 
 
 def _iso_n_days_ago(n: int) -> str:
@@ -38,8 +38,7 @@ def _iso_n_days_ago(n: int) -> str:
 def build_briefing(sb: Client, project_id: str) -> dict[str, Any]:
     cutoff = _iso_n_days_ago(LOOKBACK_DAYS)
 
-    notes = _safe_select(
-        sb,
+    notes = _select(
         sb.table("meeting_notes")
         .select("id,type,text,ts")
         .eq("project_id", project_id)
@@ -47,8 +46,7 @@ def build_briefing(sb: Client, project_id: str) -> dict[str, Any]:
         .order("ts", desc=True)
         .limit(200),
     )
-    context = _safe_select(
-        sb,
+    context = _select(
         sb.table("project_context")
         .select(
             "id,source,title,snippet,author,ref_url,"
@@ -145,15 +143,6 @@ def build_briefing(sb: Client, project_id: str) -> dict[str, Any]:
             "project_context": len(context),
         },
     }
-
-
-def _safe_select(sb: Client, query: Any) -> list[dict[str, Any]]:
-    try:
-        r = query.execute()
-        return r.data or []
-    except Exception as e:  # noqa: BLE001
-        log.warning("briefing select failed: %s", e)
-        return []
 
 
 def _build_project_summary(

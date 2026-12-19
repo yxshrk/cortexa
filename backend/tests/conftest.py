@@ -15,7 +15,7 @@ from uuid import uuid4
 import pytest
 from supabase_auth.errors import AuthInvalidJwtError
 
-from tests import fake_queue
+from tests import fake_queue, fake_store
 
 # Settings are read (and lru_cached) on first use; set required vars up front.
 os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
@@ -46,9 +46,13 @@ class _Query:
         self._on_conflict: list[str] = []
         self._filters: list[Callable[[dict[str, Any]], bool]] = []
         self._limit: int | None = None
+        self._offset = 0
+        self._cols = ["*"]
+        self._order: tuple[str, bool] | None = None
 
     # ── operations ──
-    def select(self, _cols: str = "*") -> _Query:
+    def select(self, cols: str = "*") -> _Query:
+        self._cols = [c.strip() for c in cols.split(",")]
         return self
 
     def insert(self, payload: Any) -> _Query:
@@ -90,7 +94,12 @@ class _Query:
         self._filters.append(lambda r: r.get(col) is None)
         return self
 
-    def order(self, *_a: Any, **_k: Any) -> _Query:
+    def order(self, col: str, desc: bool = False) -> _Query:
+        self._order = (col, desc)
+        return self
+
+    def range(self, start: int, end: int) -> _Query:
+        self._offset, self._limit = start, end - start + 1
         return self
 
     def limit(self, n: int) -> _Query:
@@ -129,9 +138,14 @@ class _Query:
         if self._op == "delete":
             db.tables[self._table] = [r for r in rows if r not in matched]
             return _Result([dict(r) for r in matched])
-        if self._limit is not None:
-            matched = matched[: self._limit]
-        return _Result([dict(r) for r in matched])
+        if self._order:
+            col, desc = self._order
+            matched.sort(key=lambda r: (r.get(col) is not None, r.get(col) or ""), reverse=desc)
+        matched = matched[self._offset :][: self._limit]
+        if self._cols == ["*"]:
+            return _Result([dict(r) for r in matched])
+        # Like PostgREST: only what was asked for, and null for unset columns.
+        return _Result([{c: r.get(c) for c in self._cols} for r in matched])
 
 
 class _Rpc:
@@ -189,6 +203,7 @@ def sb() -> FakeSupabase:
     fake = FakeSupabase()
     fake.insert_checks.append(one_active_run_per_window)
     fake_queue.install(fake)
+    fake_store.install(fake)
     fake.tables["projects"] = [{"id": "p1", "name": "P1"}]
     fake.tables["project_members"] = [{"project_id": "p1", "user_id": "u1"}]
     return fake

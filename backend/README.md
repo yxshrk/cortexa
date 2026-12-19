@@ -1,6 +1,6 @@
 # backend/
 
-FastAPI service for Cortexa: connector ingest, retrieval for the voice agent, the weekly planning pipeline, and action execution. It is the only component that holds the Supabase service-role key and the Hyperspell, Claude and GitHub App secrets.
+FastAPI service for Cortexa: connector ingest, retrieval for the voice agent, the weekly planning pipeline, and approved code fixes. It is the only component that holds the Supabase service-role key and the Hyperspell, Claude and GitHub App secrets.
 
 ## Layout
 
@@ -13,13 +13,12 @@ routers/
   context.py                POST /context/query (voice agent RAG), GET /context/briefing
   ingest.py                 POST /ingest/hyperspell (background job), DELETE /ingest/document/{id}
   plan.py                   POST /plan/generate (background job: synthesize → categorize → draft)
-  actions.py                POST /actions/{id}/execute (claims an approved draft; GitHub fixes go to the queue)
+  actions.py                POST /actions/{id}/execute (queues an approved GitHub fix)
   github.py                 connect a GitHub account, link a repo to a project
   projects.py               POST /projects
   realtime.py               POST /rt/token (mints an ephemeral OpenAI Realtime secret)
   meetings.py               POST /meetings/start, POST /meetings/{id}/end
   connect.py                Hyperspell OAuth: /connect/start, /status, /integrations, /revoke
-  search.py, memories.py    admin tools over Hyperspell (search, vault add/upload/crawl)
 services/
   llm.py                    call_with_tool: forced function call, gpt-5 → gpt-4.1 fallback, timeouts
   synthesizer.py            stage 1: week → knowledge_document
@@ -35,14 +34,14 @@ services/
   code_agent.py             Claude's tool loop
   workspace.py              in-memory repo copy, and what may be read or written
   github_app.py             GitHub App client (OAuth, installation tokens, commits, PRs, checks)
-  executors.py              Linear / Devin executors (stubbed)
   runs.py                   generation_runs lifecycle + stale-run reaper
   progress.py               live progress trace on generation_runs.progress
   embeddings.py             text-embedding-3-small, batched
   meeting_note_embeddings.py  repairs notes that arrived without an embedding
-  hyperspell.py             SDK wrapper: OAuth URL, mirror (list+get), search, chunker
+  hyperspell.py             Hyperspell client: OAuth URL, list and fetch documents, live search
+  chunks.py                 splits a document into passages
   briefing_builder.py       pre-meeting briefing JSON
-  supabase_writer.py        project_context upsert, project lookups
+  supabase_writer.py        document writes, project lookups
 evals/                      accuracy tests on real repositories (below)
 scripts/check_schema.py     compares the live schema against what the code expects
 tests/                      pytest suite (no database or network needed)
@@ -54,12 +53,12 @@ Every endpoint except `/health` needs a signed-in user's Supabase access token a
 
 | Endpoint | Notes |
 |---|---|
-| `POST /context/query` | Called by the voice agent mid-meeting. Local pgvector search and Hyperspell (0.5 s cap) run concurrently, then hybrid rerank. Response shape is frozen. |
+| `POST /context/query` | Called by the voice agent mid-meeting. Our search (vectors and keywords, in SQL) and Hyperspell's (0.5 s cap) run concurrently and are merged by rank. 503 if neither could search. Response shape is frozen. |
 | `GET /context/briefing` | Cheap 7-day summary, cached per project per day. |
 | `POST /rt/token` | Ephemeral Realtime secret; the real OpenAI key never reaches the browser. |
-| `POST /ingest/hyperspell` | Returns `runId` immediately; progress streams over Realtime. 409 if one is already running. |
-| `POST /plan/generate` | Same job pattern. One active run per project per ISO week. |
-| `POST /actions/{id}/execute` | Atomically claims a `draft`/`failed` action, then dispatches. Concurrent duplicate → 409 or the stored URL. `github_pr` is queued and returns 202; 429 at the fix or spending limit. For the others, a claim abandoned by a crash is released after 20 minutes. |
+| `POST /ingest/hyperspell` | Returns `runId` immediately; progress streams over Realtime. 409 if one is already running. Only new and changed documents are embedded. Documents deleted at the source are removed, but only when the whole source could be listed. |
+| `POST /plan/generate` | Same job pattern. One active run per project per ISO week. The new plan is saved in one transaction at the end. |
+| `POST /actions/{id}/execute` | Queues an approved `github_pr` action and returns 202. A second click gets a 409, or the pull request's URL once there is one; 429 at the fix or spending limit. Linear and Devin drafts are for copying and return 501. |
 | `/github/*` | Connect an account, list and link repositories. See [docs/github-code-fixes.md](../docs/github-code-fixes.md). |
 | `POST /projects` | Creates a project owned by the caller. |
 | `/connect/*`, `/meetings/*` | Hyperspell OAuth and meeting lifecycle. |
@@ -68,7 +67,7 @@ Full request/response schemas are at `/docs` (OpenAPI) when the server is runnin
 
 ## Concurrency model
 
-`supabase-py` is synchronous. Every database call made from an `async def` handler or a background pipeline goes through `asyncio.to_thread`, so a PostgREST round trip never blocks the event loop. Plain `def` handlers (`connect.py`, `meetings.py`) already run in FastAPI's thread pool.
+`supabase-py` is synchronous. Every database call made from an `async def` handler or a background pipeline goes through `asyncio.to_thread`, so a PostgREST round trip never blocks the event loop. Plain `def` handlers (such as those in `meetings.py`) already run in FastAPI's thread pool.
 
 Plans and ingest use FastAPI `BackgroundTasks`, so they run in the web process. Two guards keep that safe:
 
@@ -97,11 +96,11 @@ pytest
 ruff check .
 ```
 
-`tests/conftest.py` provides `FakeSupabase`, an in-memory implementation of the query-builder subset the app uses (including the partial unique index), so the routers and the full plan pipeline run unmodified with stubbed LLM calls. `tests/fakes.py` provides fake GitHub and Claude servers at the HTTP layer, so the real client code and SDK run against them. The queue's SQL functions are tested on a real Postgres in `supabase/tests`.
+`tests/conftest.py` provides `FakeSupabase`, an in-memory implementation of the query-builder subset the app uses (including the partial unique index), so the routers and the full plan pipeline run unmodified with stubbed LLM calls. `tests/fakes.py` provides fake GitHub and Claude servers at the HTTP layer, and `tests/test_ingest.py` a fake Hyperspell, so the real client code and SDKs run against them. The SQL functions (search, saving, the queue) are tested on a real Postgres in `supabase/tests`.
 
 ## Accuracy tests
 
-Both replay past bug fixes from a repository's git history and compare with the files the developer changed.
+**Code fixes.** Both replay past bug fixes from a repository's git history and compare with the files the developer changed.
 
 ```bash
 python -m evals.locate ~/src/some-repo --limit 60                # free: file suggestions only
@@ -109,3 +108,11 @@ python -m evals.fixes  ~/src/some-repo --limit 10 --max-usd 10   # paid: Claude 
 ```
 
 `evals.locate` on the 60 most recent bug fixes in Django (3,000 files, December 2026): a file the developer changed is the first suggestion 60% of the time, in the top 3 87% of the time, and in the top 10 92% of the time. Queries were commit titles, which are more precise than most bug reports. `evals.fixes` has not been run yet.
+
+**Search.** 34 questions about the demo data, asked through the real SQL function on a throwaway database.
+
+```bash
+DATABASE_URL=postgresql://postgres@localhost:5432/postgres python -m evals.search
+```
+
+Keywords alone put an accepted answer first for 79% of the questions and in the top 3 for 94% (December 2026). With `OPENAI_KEY` set, it also measures vectors alone and both together, which has not been run yet. The set is small, the documents are tidy, and the questions were written by the people who built the search, so use it to compare rankings, not as a claim about real teams' documents.

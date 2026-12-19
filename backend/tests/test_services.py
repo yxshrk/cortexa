@@ -1,4 +1,4 @@
-"""Progress trace, embedding batching, and the document chunker."""
+"""Progress trace and embedding batching."""
 from __future__ import annotations
 
 import asyncio
@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from services import embeddings, hyperspell, progress
+from services import embeddings, progress
 
 
 # ─── progress trace ───────────────────────────────────────────────────────────
@@ -73,17 +73,3 @@ def test_embed_many_never_sends_empty_strings(monkeypatch):
     )
     asyncio.run(embeddings.embed_many(["", "a"]))
     assert all(sent)
-
-
-# ─── chunker ──────────────────────────────────────────────────────────────────
-def test_short_document_is_kept_whole():
-    text = "Intro paragraph.\n\nSecond paragraph."
-    out = hyperspell.build_embedding_text(text)
-    assert "Intro paragraph." in out and "Second paragraph." in out
-
-
-def test_long_document_samples_head_middle_and_tail_within_budget():
-    paras = [f"PARA{i:03d} " + "lorem ipsum " * 90 for i in range(60)]
-    out = hyperspell.build_embedding_text("\n\n".join(paras), max_chars=8000)
-    assert len(out) <= 8000
-    assert "PARA000" in out and "PARA059" in out and "PARA030" in out

@@ -3,7 +3,7 @@
 The voice client inserts ``embedding`` directly. This is a repair layer: if a
 note arrives without one (or was inserted by the seed script), the backend
 fills it in before ``/context/query`` runs the pgvector RPC, since
-``search_context`` skips rows with a NULL embedding.
+``search_project`` finds a note without an embedding only by its words.
 
 Caller pattern:
 

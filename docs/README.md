@@ -1,26 +1,22 @@
 # docs/
 
-Knowledge dumps for the team and other agents to verify and build on. **Not** the same as the original hackathon plans (`hackathon/`) — these are research notes for specific external systems.
+How parts of Cortexa work, and research notes on external systems. The original plans are in [`hackathon/`](./hackathon/).
 
 | File | Topic |
 |---|---|
-| [`hyperspell.md`](./hyperspell.md) | What we know about Hyperspell's connectors, SDKs, API surface, source enum mapping. |
+| [`github-code-fixes.md`](./github-code-fixes.md) | From an approved action to a draft PR: design, limits and setup. |
+| [`code-map.md`](./code-map.md) | How Cortexa works out what uses what in a repository. |
+| [`hyperspell.md`](./hyperspell.md) | How Cortexa uses Hyperspell, and what to know about its SDK. |
 
-## Conventions
+## Conventions for research notes
 
 - Cite the upstream URL for every claim.
-- Tag unverified claims with `[VERIFY]` so other agents can pick them up.
+- Tag unverified claims with `[VERIFY]`.
 - When you verify or contradict something, **edit the doc** and commit — don't silently override.
-- Keep these summarized, not raw transcripts. Agents need signal density.
-
-## When to add a new doc here
-
-- A new external API/SDK enters the build (e.g. add `linear.md`, `devin.md` if scope grows).
-- An integration has tribal knowledge worth preserving (auth gotchas, rate-limit quirks, undocumented behavior).
-- A teammate's research output that should outlive the conversation it came from.
+- Keep these summarized, not raw transcripts.
 
 ## When NOT to use this folder
 
 - For the shipped architecture → the root [`README.md`](../README.md) and [`backend/README.md`](../backend/README.md).
 - For the day-of plans (PRD, technical runbook, per-person plans) → [`hackathon/`](./hackathon/).
-- For runnable migrations / fixtures → `supabase/`, `backend/fixtures/`.
+- For runnable migrations → `supabase/`.

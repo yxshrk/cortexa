@@ -1,3 +1,5 @@
+import type { AudioCapture } from "./meetingAudio";
+
 export type RealtimeTranscriptEvent =
   | { type: "delta"; text: string }
   | { type: "completed"; text: string };
@@ -18,7 +20,7 @@ export type RealtimeConnection = {
 };
 
 export type ConnectRealtimeOptions = {
-  stream: MediaStream;
+  audio: AudioCapture;
   token: string;
   briefingPrompt: string;
   queryContext: (query: string) => Promise<ProjectContextItem[]>;
@@ -27,14 +29,29 @@ export type ConnectRealtimeOptions = {
   onError: (error: Error) => void;
 };
 
+/** Takes over `options.audio`: it is released by `close()`, or if connecting fails. */
 export async function connectRealtime(
   options: ConnectRealtimeOptions,
 ): Promise<RealtimeConnection> {
   const pc = new RTCPeerConnection();
+  const close = () => {
+    pc.close();
+    options.audio.stop();
+  };
+  try {
+    await connect(pc, options);
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return { close };
+}
+
+async function connect(pc: RTCPeerConnection, options: ConnectRealtimeOptions) {
   const dc = pc.createDataChannel("oai-events");
 
-  for (const track of options.stream.getAudioTracks()) {
-    pc.addTrack(track, options.stream);
+  for (const track of options.audio.stream.getAudioTracks()) {
+    pc.addTrack(track, options.audio.stream);
   }
 
   pc.addEventListener("connectionstatechange", () => {
@@ -130,12 +147,16 @@ export async function connectRealtime(
         const query = args.query?.trim();
         if (!query) return;
 
-        const items = await options.queryContext(query).catch((error) => {
+        // "The search failed" and "nothing was found" must not look the same.
+        let output: unknown;
+        try {
+          const items = await options.queryContext(query);
+          options.onContextItems(query, items);
+          output = items;
+        } catch (error) {
           options.onError(error instanceof Error ? error : new Error(String(error)));
-          return [];
-        });
-
-        options.onContextItems(query, items);
+          output = { error: "The search failed. Don't conclude that nothing exists." };
+        }
 
         dc.send(
           JSON.stringify({
@@ -143,7 +164,7 @@ export async function connectRealtime(
             item: {
               type: "function_call_output",
               call_id: payload.call_id,
-              output: JSON.stringify(items),
+              output: JSON.stringify(output),
             },
           }),
         );
@@ -174,12 +195,4 @@ export async function connectRealtime(
 
   const answer = await sdpResponse.text();
   await pc.setRemoteDescription({ type: "answer", sdp: answer });
-
-  return {
-    close: () => {
-      dc.close();
-      pc.close();
-      options.stream.getTracks().forEach((track) => track.stop());
-    },
-  };
 }

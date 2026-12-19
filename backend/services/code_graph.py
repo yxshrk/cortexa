@@ -69,6 +69,9 @@ class FileFacts:
     exports: dict[str, str] = field(default_factory=dict)  # public name -> local name
     # name -> [(line, what it was read from: None bare, "a.b" dotted, "" unknown)]
     refs: dict[str, list[tuple[int, str | None]]] = field(default_factory=lambda: defaultdict(list))
+    # Names this file gives another meaning somewhere: parameters, variables, and
+    # "module.name" where it sets an attribute on a module.
+    rebound: set[str] = field(default_factory=set)
     dynamic: bool = False  # exports can't be listed by reading (module.exports, __getattr__)
     error_line: int | None = None
 
@@ -148,7 +151,22 @@ def _base_of(node: Node | None) -> str:
     return text if _DOTTED.match(text) else ""
 
 
+def _rebind_attributes(left: Node | None, facts: FileFacts) -> None:
+    """``settings.DEBUG = True`` makes the name, so it isn't a use of one."""
+    for node in (left, *left.children) if left is not None else ():
+        if node.type in ("attribute", "member_expression"):
+            facts.rebound.add(_base_of(node))
+
+
 # ─── Python ───────────────────────────────────────────────────────────────────
+_PY_BINDERS = frozenset((
+    "parameters", "lambda_parameters", "typed_parameter", "default_parameter", "typed_default_parameter",
+    "list_splat_pattern", "dictionary_splat_pattern", "pattern_list", "tuple_pattern", "list_pattern",
+    "for_statement", "for_in_clause", "as_pattern_target", "named_expression", "global_statement",
+    "case_pattern", "dotted_name",  # dotted_name: a capture in a case pattern; imports aren't walked
+))
+
+
 def _read_python(root: Node, facts: FileFacts) -> None:
     # (node, its parent, enclosing class, is module level). The parent is carried
     # along because Node.parent searches from the root every time.
@@ -159,6 +177,7 @@ def _read_python(root: Node, facts: FileFacts) -> None:
         if kind in ("function_definition", "class_definition"):
             name = _text(node.child_by_field_name("name"))
             is_class = kind == "class_definition"
+            facts.rebound.add(name)
             if top or owner:
                 _define(facts, node, name, "class" if is_class else "function", owner, parent)
             if top:
@@ -188,6 +207,8 @@ def _read_python(root: Node, facts: FileFacts) -> None:
                 if top:
                     facts.exports[alias] = alias
             continue
+        if kind == "assignment":
+            _rebind_attributes(node.child_by_field_name("left"), facts)
         if top and kind in ("assignment", "for_statement", "type_alias_statement"):
             left = node.child_by_field_name("left")
             for target in _identifiers(left) if left else ():
@@ -217,7 +238,14 @@ def _python_ref(node: Node, parent: Node | None, facts: FileFacts) -> None:
             return
         if parent.type == "attribute" and parent.child_by_field_name("attribute") == node:
             base = _base_of(parent.child_by_field_name("object"))
-    facts.refs[_text(node)].append((_line(node), base))
+        elif parent.type in _PY_BINDERS or (
+            parent.type == "assignment" and parent.child_by_field_name("left") == node
+        ):
+            facts.rebound.add(_text(node))
+    name = _text(node)
+    # globals()["X"] = … and sys.modules[__name__] = … add names we can't see.
+    facts.dynamic |= (name == "globals" and base is None) or (name == "modules" and base == "sys")
+    facts.refs[name].append((_line(node), base))
 
 
 def _identifiers(node: Node) -> Iterator[str]:
@@ -237,6 +265,11 @@ _JS_DEFINITIONS = {
     "abstract_class_declaration": "class", "interface_declaration": "interface",
     "type_alias_declaration": "type", "enum_declaration": "enum", "internal_module": "namespace",
 }
+_JS_BINDERS = frozenset((
+    "formal_parameters", "required_parameter", "optional_parameter", "rest_pattern", "array_pattern",
+    "object_pattern", "pair_pattern", "assignment_pattern", "object_assignment_pattern",
+    "for_in_statement", "catch_clause", "variable_declarator",
+))
 _JS_FUNCTION_VALUES = ("arrow_function", "function_expression", "class")
 _JS_TRANSPARENT = ("program", "export_statement", "ambient_declaration", "lexical_declaration",
                    "variable_declaration", "expression_statement")
@@ -258,6 +291,16 @@ def _read_js(root: Node, facts: FileFacts) -> None:
             continue
         name_node = node.child_by_field_name("name")
         inner = None
+        if kind in _JS_DEFINITIONS:
+            facts.rebound.add(_text(name_node))
+        elif kind == "variable_declarator" and "require(" not in _text(node.child_by_field_name("value"))[:8]:
+            facts.rebound.update(_identifiers(name_node) if name_node else ())
+        elif kind == "assignment_expression":
+            _rebind_attributes(node.child_by_field_name("left"), facts)
+        elif kind == "arrow_function":
+            facts.rebound.add(_text(node.child_by_field_name("parameter")))
+        elif kind == "shorthand_property_identifier_pattern":
+            facts.rebound.add(_text(node))
         if kind in _JS_DEFINITIONS and name_node:
             if top:
                 _define(facts, node, _text(name_node), _JS_DEFINITIONS[kind], None, parent)
@@ -301,6 +344,8 @@ def _js_ref(node: Node, parent: Node | None, facts: FileFacts) -> None:
         base = _base_of(parent.child_by_field_name("object"))
     elif parent is not None and parent.type == "nested_type_identifier" and parent.child_by_field_name("name") == node:
         base = _base_of(parent.child_by_field_name("module"))
+    elif parent is not None and parent.type in _JS_BINDERS:
+        facts.rebound.add(_text(node))
     facts.refs[_text(node)].append((_line(node), base))
 
 
@@ -592,8 +637,9 @@ class CodeGraph:
                     queue.append(star)
         return False
 
-    def broken_imports(self) -> set[Broken]:
-        """Names imported from a file in this repository that doesn't have them."""
+    def broken_references(self) -> set[Broken]:
+        """Names used from a file in this repository that doesn't have them:
+        ``from access import gone`` and ``access.gone()``."""
         out = set()
         for path, facts in self.facts.items():
             for imp in facts.imports:
@@ -602,7 +648,28 @@ class CodeGraph:
                 bound = self._target(path, imp)
                 if bound and bound.name and not self._offers(bound.path, bound.name):
                     out.add(Broken(path, imp.line, bound.name, bound.path))
+            # A name that also means something else in this file isn't followed:
+            # in `def f(config): config.x`, config isn't the module.
+            modules = {
+                alias: bound.path
+                for alias, bound in self.bindings(path).items()
+                if bound.name is None and alias not in facts.rebound
+            }
+            for name, uses in facts.refs.items():
+                if name.startswith("__"):  # __file__, __name__: every module has them
+                    continue
+                for line, base in uses:
+                    target = modules.get(base) if base else None
+                    if target and f"{base}.{name}" not in facts.rebound and not self._offers(target, name) and not self._submodule(target, name):
+                        out.add(Broken(path, line, name, target))
         return out
+
+    def _submodule(self, path: str, name: str) -> bool:
+        """``package.name`` may be a file in the package, not a name in it."""
+        folder, file = posixpath.split(path)
+        return file.startswith("__init__.") and any(
+            p.startswith(posixpath.join(folder, name) + end) for p in self._files for end in (".", "/")
+        )
 
     # ── questions ──
     @cached_property

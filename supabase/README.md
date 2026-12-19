@@ -1,6 +1,6 @@
 # Supabase Setup
 
-This directory contains the Project Brain Supabase schema.
+This directory contains the Cortexa schema.
 
 ## Files
 
@@ -11,7 +11,7 @@ This directory contains the Project Brain Supabase schema.
   - `20260510120000_add_generation_run_progress.sql`: `generation_runs.progress` (live trace)
   - `20260510130000_add_ingest_run_kind.sql`: `run_kind` enum; active-run index includes `kind`
   - `20260510140000_add_meetings_to_realtime.sql`: `meetings` in the Realtime publication
-  - `20261130120000_search_context_use_hnsw.sql`: `search_context` rewritten so HNSW indexes are used
+  - `20261130120000_search_context_use_hnsw.sql`: an earlier attempt to use the HNSW indexes, replaced below
   - `20261130120100_append_generation_run_event.sql`: atomic progress-event append
   - `20261130120200_project_context_ts_from_source.sql`: `ts` = document modified time (+ backfill, index)
   - `20261130120300_generated_actions_claimed_at.sql`: claim timestamp so abandoned executions can be released (required by the backend)
@@ -19,13 +19,17 @@ This directory contains the Project Brain Supabase schema.
   - `20261218090100_github_integration.sql`: GitHub accounts, repo grants and links; `error`, `progress` and `executed_by` on actions
   - `20261219090000_fix_jobs.sql`: the queue of code fixes and its functions; check results on actions
   - `20261219090100_plan_item_sources.sql`: which notes and documents a plan item came from
-- `tests/`: applies all of the above to a real Postgres and checks who can see what, and that the fix queue holds up under concurrency and crashes
+  - `20261220090000_document_chunks.sql`: documents split into passages; `search_project` (vectors and keywords) and `save_document`
+  - `20261220090100_save_plan.sql`: `save_plan`, which replaces a plan in one transaction
+- `tests/`: applies all of the above to a real Postgres and checks who can see what, that search is right and uses its index, that plans and documents are saved whole, and that the fix queue holds up under concurrency and crashes
 
-The HNSW rewrite needs **pgvector 0.8+** (iterative index scans keep the per-project filter from starving results). On older pgvector it leaves the exact-scan function in place and raises a notice; upgrade the extension and re-run it.
+Search needs **pgvector 0.8+** (iterative index scans keep the per-project filter from starving results). On an older version the migration stops and says how to upgrade.
+
+After `20261220090000`, existing documents stay searchable by their old embedding. The next sync splits them into passages.
 
 ## Deploy
 
-In the Supabase SQL editor, run `migration_to_v2.sql`, then each file in `migrations/` in order. All migrations are idempotent (`create or replace`, `if not exists`).
+In the Supabase SQL editor, run `migration_to_v2.sql`, then each file in `migrations/` in order. Run each file once. If one fails part way, those from `20261218` on can be run again; tests check this.
 
 ## Required Environment
 
@@ -62,7 +66,7 @@ The v2 schema adds these tables to `supabase_realtime`:
 - **anon** (signed out) can do nothing.
 - **authenticated** can read the projects they are members of, and everything in them. They can insert only into `meeting_notes` and `meeting_transcript_chunks`, for meetings in those projects.
 - **service_role** (the backend) bypasses RLS and checks membership itself.
-- The GitHub tables are backend-only.
+- `document_chunks`, the fix queue and the GitHub tables are backend-only.
 
 `meetingId` in frontend code means the internal Supabase `meetings.id`, not a Google Meet identifier.
 

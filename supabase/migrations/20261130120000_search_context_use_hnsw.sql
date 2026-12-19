@@ -1,6 +1,10 @@
 -- ============================================================================
 -- search_context: make the HNSW indexes actually serve the query.
 --
+-- SUPERSEDED by 20261220090000_document_chunks.sql. This version still didn't
+-- use the indexes: called as a function, Postgres plans it without knowing the
+-- limit. Kept because migrations are history.
+--
 -- The v2 function scored every row in both tables, UNIONed them, then sorted
 -- the union by a computed `score`. pgvector can only use an HNSW index for
 --

@@ -29,6 +29,7 @@ def label_sources(
         used = [r for r in rows if str(r.get("id")) in shown]
         for i, row in enumerate(used, 1):
             kind = row.get("type") if prefix == "N" else row.get("source")
-            text = " ".join(str(row.get("text") or row.get("title") or row.get("snippet") or "").split())
+            parts = (row.get("text"),) if prefix == "N" else (row.get("title"), row.get("snippet"))
+            text = " ".join(": ".join(str(p) for p in parts if p).split())
             out.append(Source(f"{prefix}{i}", column, str(row["id"]), f"[{kind}] {text[:MAX_TEXT]}"))
     return out

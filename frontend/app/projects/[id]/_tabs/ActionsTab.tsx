@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { GitHubPanel } from "@/components/GitHubPanel";
+import { draftText } from "@/lib/draftText";
 import { PlanItemSources } from "@/components/PlanItemSources";
 import { supabase } from "@/lib/supabase";
 
@@ -39,10 +40,6 @@ const ACTION_META: Record<ActionType, { label: string; emoji: string; tone: stri
   github_pr: { label: "GitHub PR", emoji: "🐙", tone: "border-slate-200" },
   devin_handoff: { label: "Devin handoff", emoji: "🤖", tone: "border-cyan-200" },
 };
-
-// Matches STALE_CLAIM_AFTER in backend/routers/actions.py. Not for GitHub: those
-// wait in a queue that recovers by itself.
-const STALE_CLAIM_MS = 20 * 60 * 1000;
 
 const CATEGORY_EMOJI: Record<PlanItemRef["category"], string> = {
   bug_fix: "🐛",
@@ -198,7 +195,7 @@ export default function ActionsTab({ projectId }: { projectId: string }) {
           </h2>
           <p className="text-[12px] text-ink-500 mt-1 leading-relaxed">
             Nothing runs until you press a button. For GitHub, Claude writes the change and opens a
-            draft pull request. Linear and Devin are placeholders for now.
+            draft pull request. Linear and Devin drafts are yours to copy and paste.
           </p>
         </div>
         <FilterPicker value={filter} onChange={setFilter} actions={actions} />
@@ -210,7 +207,7 @@ export default function ActionsTab({ projectId }: { projectId: string }) {
         <TargetTile
           icon="📋"
           label="Linear"
-          detail="Create issue · update status"
+          detail="Ticket text to copy"
           count={targetCounts.linear_ticket}
           active={filter === "linear_ticket"}
           onClick={() => setFilter(filter === "linear_ticket" ? "all" : "linear_ticket")}
@@ -226,7 +223,7 @@ export default function ActionsTab({ projectId }: { projectId: string }) {
         <TargetTile
           icon="🤖"
           label="Devin"
-          detail="Spawn autonomous task"
+          detail="Task text to copy"
           count={targetCounts.devin_handoff}
           active={filter === "devin_handoff"}
           onClick={() => setFilter(filter === "devin_handoff" ? "all" : "devin_handoff")}
@@ -236,8 +233,7 @@ export default function ActionsTab({ projectId }: { projectId: string }) {
       {actions.length === 0 ? (
         <div className="rounded-xl border border-dashed border-ink-200 bg-white p-10 text-center text-ink-400">
           <div className="text-sm">
-            Action cards appear here via Supabase realtime as the action drafter writes them.
-            Generate a knowledge document on the <strong>Knowledge Doc</strong> tab to populate.
+            Actions appear here when a plan is ready. Generate a knowledge document on the <strong>Knowledge Doc</strong> tab to populate.
           </div>
         </div>
       ) : visible.length === 0 ? (
@@ -393,15 +389,10 @@ function ActionCard({
       "",
   ).trim();
 
-  const isExecuted = action.status === "executed" && !!action.external_url;
-  // The server lets go of a claim this old: the job died with a restart.
-  const abandoned =
-    action.status === "executing" &&
-    action.action_type !== "github_pr" &&
-    !!action.claimed_at &&
-    Date.now() - Date.parse(action.claimed_at) > STALE_CLAIM_MS;
-  const isExecuting = (action.status === "executing" && !abandoned) || busy;
-  const isFailed = action.status === "failed" || abandoned || !!error;
+  const isGitHub = action.action_type === "github_pr";
+  const isExecuted = isGitHub && action.status === "executed" && !!action.external_url;
+  const isExecuting = action.status === "executing" || busy;
+  const isFailed = action.status === "failed" || !!error;
   const problem = error ?? (isExecuting ? null : action.error);
 
   return (
@@ -411,7 +402,7 @@ function ActionCard({
           <span className="text-[13px]">{meta.emoji}</span>
           <span>{meta.label}</span>
         </div>
-        <ActionStatusPill status={action.status} />
+        {isGitHub && <ActionStatusPill status={action.status} />}
       </div>
       <div className="text-[13px] font-medium text-ink-900 line-clamp-2">{headline}</div>
       {detail && <p className="text-[12px] text-ink-600 line-clamp-3 leading-snug">{detail}</p>}
@@ -430,7 +421,9 @@ function ActionCard({
         </div>
       )}
       {problem && <div className="text-[11px] text-rose-700 break-words">{problem}</div>}
-      {isExecuted ? (
+      {!isGitHub ? (
+        <CopyDraft text={draftText(payload)} />
+      ) : isExecuted ? (
         <a
           href={action.external_url ?? "#"}
           target="_blank"
@@ -451,10 +444,31 @@ function ActionCard({
             " disabled:opacity-50"
           }
         >
-          {isExecuting ? "Working…" : isFailed ? "Retry" : action.action_type === "github_pr" ? "Write the fix" : "Execute"}
+          {isExecuting ? "Working…" : isFailed ? "Retry" : "Write the fix"}
         </button>
       )}
     </article>
+  );
+}
+
+function CopyDraft({ text }: { text: string }) {
+  const [label, setLabel] = useState("Copy draft");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setLabel("Copied");
+    } catch {
+      setLabel("Couldn't copy");
+    }
+    setTimeout(() => setLabel("Copy draft"), 2000);
+  }
+  return (
+    <button
+      onClick={copy}
+      className="text-[12px] font-medium rounded-md border border-ink-300 bg-white text-ink-900 px-2.5 py-1.5 hover:border-ink-500 transition-colors duration-150"
+    >
+      <span aria-live="polite">{label}</span>
+    </button>
   );
 }
 

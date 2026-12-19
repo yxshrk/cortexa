@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import FastAPI
@@ -16,50 +16,27 @@ from tests.conftest import AUTH
 
 
 def _row(**kw):
-    base = {"origin": "local", "source": "drive", "id": "x", "title": None, "snippet": None,
-            "ref_url": None, "ts": None, "score": 0.5, "_raw_score": 0.5}
-    return {**base, **kw}
+    return {"source": "drive", "id": "x", "external_id": None, "title": None, "snippet": None, "ref_url": None,
+            "ts": None, "note_type": None, "score": 0.5, "rank_score": 1 / 61, **kw}
 
 
-# ─── ranking (pure functions) ─────────────────────────────────────────────────
-def test_lexical_overlap_beats_slightly_higher_cosine():
-    exact = _row(id="exact", title="ENG-1234 rate limiter", _raw_score=0.50)
-    vague = _row(id="vague", title="traffic shaping notes", _raw_score=0.55)
-    ranked = context._hybrid_rerank([vague, exact], "ENG-1234 rate limiter")
-    assert [r["id"] for r in ranked] == ["exact", "vague"]
+def _hit(rid, snippet="live"):
+    return hyperspell.SearchHit(source="slack", resource_id=rid, title=rid, snippet=snippet, ref_url=None)
 
 
-def test_public_score_stays_raw_similarity():
-    rows = context._hybrid_rerank([_row(id="a", _raw_score=0.4, score=0.4, title="a b")], "a b")
-    public = context._public_context_row(rows[0])
-    assert public["score"] == 0.4
-    assert not any(k.startswith("_") for k in public)
+# ─── merging our results with Hyperspell's ────────────────────────────────────
+def test_a_document_found_by_both_is_listed_once_and_moves_up():
+    local = [_row(id="1", external_id="A", rank_score=2 / 61), _row(id="2", external_id="B", rank_score=1 / 62, snippet="ours")]
+    out = context._merge(local, [_hit("B"), _hit("C")], k=5)
+    assert [(r["id"], r["origin"]) for r in out] == [("1", "local"), ("2", "local"), ("C", "hyperspell")]
+    assert out[1]["snippet"] == "ours"
+    local[0]["rank_score"] = 1 / 61
+    assert context._merge(local, [_hit("B")], k=1)[0]["id"] == "2"
 
 
-@pytest.mark.parametrize(
-    ("age", "expected"),
-    [(timedelta(hours=1), 1.0), (timedelta(hours=48), 0.7), (timedelta(days=5), 0.4),
-     (timedelta(days=30), 0.15)],
-)
-def test_recency_buckets(age, expected):
-    ts = (datetime.now(UTC) - age).isoformat()
-    assert context._recency_signal(ts) == expected
-
-
-def test_recency_handles_missing_and_bad_ts():
-    assert context._recency_signal(None) == 0.0
-    assert context._recency_signal("not a date") == 0.0
-
-
-def test_dedupe_keeps_best_ranked_copy_and_caps_k():
-    rows = [
-        _row(id="1", ref_url="u", _rank_score=0.3),
-        _row(id="2", ref_url="u", _rank_score=0.9),
-        _row(id="3", _rank_score=0.5),
-        _row(id="4", _rank_score=0.1),
-    ]
-    out = context._dedupe_and_sort(rows, k=2)
-    assert [r["id"] for r in out] == ["2", "3"]
+def test_notes_are_titled_by_their_type():
+    out = context._merge([_row(source="meeting", note_type="action_item")], [], k=1)
+    assert out[0]["title"] == "Action item"
 
 
 def test_cache_is_bounded(monkeypatch):
@@ -76,10 +53,9 @@ def test_cache_is_bounded(monkeypatch):
 @pytest.fixture
 def client(sb, monkeypatch):
     sb.tables["projects"] = [{"id": "p1", "hyperspell_user_id": "pri-p1"}]
-    sb.tables["meeting_notes"] = [{"id": "n1", "type": "decision", "text": "ship v2"}]
-    sb.rpcs["search_context"] = lambda _params: [
-        {"source": "meeting", "id": "n1", "title": None, "snippet": "ship v2", "ref_url": None,
-         "ts": datetime.now(UTC).isoformat(), "score": 0.8},
+    sb.rpcs["search_project"] = lambda _params: [
+        _row(source="meeting", id="n1", snippet="ship v2", note_type="decision",
+             ts=datetime.now(UTC).isoformat(), score=0.8),
     ]
 
     async def fake_embed(_q):
@@ -104,7 +80,7 @@ def test_slow_hyperspell_cannot_stall_the_answer(client, monkeypatch):
         await asyncio.sleep(3)
         raise AssertionError("should have been abandoned")
 
-    monkeypatch.setattr(hyperspell, "search_with_answer", slow_search)
+    monkeypatch.setattr(hyperspell, "live_search", slow_search)
     t0 = time.monotonic()
     r = client.post("/context/query", json={"projectId": "p1", "query": "ship"})
     elapsed = time.monotonic() - t0
@@ -126,7 +102,7 @@ def test_slow_embedding_backfill_cannot_stall_the_answer(client, monkeypatch):
     monkeypatch.setattr(
         meeting_note_embeddings, "backfill_missing_meeting_note_embeddings", slow_backfill
     )
-    monkeypatch.setattr(hyperspell, "search_with_answer", no_hyperspell)
+    monkeypatch.setattr(hyperspell, "live_search", no_hyperspell)
     t0 = time.monotonic()
     r = client.post("/context/query", json={"projectId": "p1", "query": "ship"})
     assert r.status_code == 200 and len(r.json()) == 1
@@ -137,7 +113,7 @@ def test_hyperspell_failure_degrades_to_local(client, monkeypatch):
     async def broken(**_k):
         raise RuntimeError("hyperspell 500")
 
-    monkeypatch.setattr(hyperspell, "search_with_answer", broken)
+    monkeypatch.setattr(hyperspell, "live_search", broken)
     r = client.post("/context/query", json={"projectId": "p1", "query": "ship"})
     assert r.status_code == 200 and len(r.json()) == 1
 
@@ -146,12 +122,8 @@ def test_cached_answer_is_not_reused_for_a_larger_k(client, sb, monkeypatch):
     async def no_hyperspell(**_k):
         raise RuntimeError("off")
 
-    monkeypatch.setattr(hyperspell, "search_with_answer", no_hyperspell)
-    sb.rpcs["search_context"] = lambda params: [
-        {"source": "drive", "id": f"d{i}", "title": None, "snippet": "ship", "ref_url": None,
-         "ts": None, "score": 0.9 - i / 100}
-        for i in range(params["p_limit"])
-    ]
+    monkeypatch.setattr(hyperspell, "live_search", no_hyperspell)
+    sb.rpcs["search_project"] = lambda p: [_row(id=f"d{i}", rank_score=1 / (61 + i)) for i in range(p["p_limit"])]
     small = client.post("/context/query", json={"projectId": "p1", "query": "ship", "k": 2})
     large = client.post("/context/query", json={"projectId": "p1", "query": "ship", "k": 5})
     assert len(small.json()) == 2
@@ -161,3 +133,48 @@ def test_cached_answer_is_not_reused_for_a_larger_k(client, sb, monkeypatch):
 def test_unknown_project_404(client):
     r = client.post("/context/query", json={"projectId": "nope", "query": "x"})
     assert r.status_code == 404
+
+
+# ─── failures must not look like "nothing found" ──────────────────────────────
+def ask(client):
+    return client.post("/context/query", json={"projectId": "p1", "query": "ship"})
+
+
+def test_without_embeddings_the_search_uses_words_and_is_not_cached(client, sb, monkeypatch):
+    seen = []
+    answer = sb.rpcs["search_project"]
+    sb.rpcs["search_project"] = lambda p: seen.append(p) or answer(p)
+
+    async def down(_q):
+        raise RuntimeError("openai down")
+
+    with monkeypatch.context() as m:
+        m.setattr(embeddings, "embed_one", down)
+        assert len(ask(client).json()) == 1
+    assert len(ask(client).json()) == 1
+    assert [p["q_emb"] is None for p in seen] == [True, False]
+    ask(client)
+    assert len(seen) == 2  # the complete answer was cached
+
+
+def test_a_search_that_failed_says_so(client, sb, monkeypatch):
+    answer = sb.rpcs.pop("search_project")
+    assert ask(client).status_code == 503
+
+    async def live(**_k):
+        return [_hit("a")]
+
+    with monkeypatch.context() as m:
+        m.setattr(hyperspell, "live_search", live)
+        assert [r["origin"] for r in ask(client).json()] == ["hyperspell"]
+    sb.rpcs["search_project"] = answer
+    assert [r["id"] for r in ask(client).json()] == ["n1"]
+
+
+def test_a_failed_briefing_is_not_cached(client, monkeypatch):
+    params = {"projectId": "p1"}
+    context._briefing_cache.clear()
+    with monkeypatch.context() as m:
+        m.setattr(context.briefing_builder, "_select", lambda _q: 1 / 0)
+        assert client.get("/context/briefing", params=params).status_code == 503
+    assert client.get("/context/briefing", params=params).status_code == 200

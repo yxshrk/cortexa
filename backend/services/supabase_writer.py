@@ -1,103 +1,51 @@
 """Thin wrappers for the small handful of Supabase writes the backend does."""
 from __future__ import annotations
 
-import logging
-from collections.abc import Iterable
 from typing import Any
 
 from supabase import Client
 
-log = logging.getLogger(__name__)
+PAGE = 1000  # PostgREST returns at most this many rows
+DELETE_BATCH = 40
 
 
-def upsert_project_context(
-    sb: Client,
-    rows: Iterable[dict[str, Any]],
-) -> dict[str, int]:
-    """Idempotent upsert into project_context.
-
-    The schema has TWO partial unique indexes:
-        (project_id, source, external_id) WHERE external_id IS NOT NULL
-        (project_id, source, content_hash) WHERE content_hash IS NOT NULL
-
-    PostgREST/Supabase ``upsert(on_conflict=...)`` cannot reliably target a
-    partial unique index by column list — and even when it can, a row that
-    carries BOTH an external_id and a content_hash can still collide on the
-    second index when the sender retries with the same body. We therefore
-    do explicit select-then-update-or-insert per row:
-
-        1. If external_id is set, look up by (project_id, source, external_id).
-           Found → UPDATE that row's content fields.
-        2. Else look up by (project_id, source, content_hash).
-           Found → UPDATE that row.
-        3. Otherwise INSERT.
-
-    Returns counts: ``{"inserted", "updated", "errors"}``.
-    """
-    rows = list(rows)
-    counts = {"inserted": 0, "updated": 0, "errors": 0}
-    if not rows:
-        return counts
-
-    for row in rows:
-        try:
-            existing_id = _find_existing_id(sb, row)
-            if existing_id:
-                update_payload = {k: v for k, v in row.items() if k != "project_id"}
-                sb.table("project_context").update(update_payload).eq(
-                    "id", existing_id
-                ).execute()
-                counts["updated"] += 1
-            else:
-                sb.table("project_context").insert(row).execute()
-                counts["inserted"] += 1
-        except Exception as e:  # noqa: BLE001 — best-effort per-row, keep batch alive
-            counts["errors"] += 1
-            log.warning(
-                "project_context upsert row failed (project=%s source=%s ext=%s): %s",
-                row.get("project_id"),
-                row.get("source"),
-                row.get("external_id"),
-                e,
-            )
-
-    return counts
-
-
-def _find_existing_id(sb: Client, row: dict[str, Any]) -> str | None:
-    """Look up a matching project_context row id, preferring external_id."""
-    project_id = row["project_id"]
-    source = row["source"]
-    external_id = row.get("external_id")
-    content_hash = row.get("content_hash")
-
-    if external_id:
-        r = (
+def document_hashes(sb: Client, project_id: str, source: str) -> dict[str, str | None]:
+    """external_id -> content_hash of every document stored for a source."""
+    out: dict[str, str | None] = {}
+    start = 0
+    while True:
+        rows = (
             sb.table("project_context")
-            .select("id")
+            .select("external_id,content_hash")
             .eq("project_id", project_id)
             .eq("source", source)
-            .eq("external_id", external_id)
-            .limit(1)
+            .order("id")
+            .range(start, start + PAGE - 1)
             .execute()
+            .data
+            or []
         )
-        if r.data:
-            return r.data[0]["id"]
+        out |= {r["external_id"]: r["content_hash"] for r in rows if r["external_id"]}
+        if len(rows) < PAGE:
+            return out
+        start += PAGE
 
-    if content_hash:
-        r = (
+
+def save_document(sb: Client, document: dict[str, Any], chunks: list[dict[str, Any]]) -> bool:
+    """Write a document and its passages in one transaction. True if it is new."""
+    return bool(sb.rpc("save_document", {"p_document": document, "p_chunks": chunks}).execute().data)
+
+
+def delete_documents(sb: Client, project_id: str, source: str, external_ids: list[str]) -> None:
+    for i in range(0, len(external_ids), DELETE_BATCH):  # the ids go into the URL
+        (
             sb.table("project_context")
-            .select("id")
+            .delete()
             .eq("project_id", project_id)
             .eq("source", source)
-            .eq("content_hash", content_hash)
-            .limit(1)
+            .in_("external_id", external_ids[i : i + DELETE_BATCH])
             .execute()
         )
-        if r.data:
-            return r.data[0]["id"]
-
-    return None
 
 
 def get_project(sb: Client, project_id: str) -> dict[str, Any] | None:

@@ -1,4 +1,4 @@
-"""Seed the Project Brain Supabase project with demo data.
+"""Seed a Cortexa Supabase project with demo data.
 
 Reads each table's JSON file under data/ and UPSERTs the rows in
 foreign-key-safe order using the Supabase service-role client.
@@ -13,7 +13,7 @@ also just run:
     cd data && python seed.py
 
 Env required:
-    SUPABASE_URL                  e.g. https://walgjemfqjxhrixqtaey.supabase.co
+    SUPABASE_URL                  e.g. https://<project-ref>.supabase.co
     SUPABASE_SERVICE_ROLE_KEY     service-role key (bypasses RLS)
 
 Optional:
@@ -41,7 +41,10 @@ from supabase import Client, create_client
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = HERE
-BACKEND_ENV = HERE.parent / "backend" / ".env"
+BACKEND = HERE.parent / "backend"
+BACKEND_ENV = BACKEND / ".env"
+sys.path.insert(0, str(BACKEND))
+from services import chunks  # noqa: E402
 
 # Insert order respects FK dependencies.
 INSERT_ORDER: list[tuple[str, str]] = [
@@ -100,6 +103,19 @@ def _wipe(sb: Client) -> None:
         print(f"  - wiped {table}")
 
 
+def _make_searchable(sb: Client, documents: list[dict]) -> None:
+    """Split the documents into passages, as ingest does, but without embeddings:
+    search matches their words, not their meaning."""
+    for doc in documents:
+        passages = chunks.split(doc["full_text"] or "")
+        sb.table("document_chunks").delete().eq("document_id", doc["id"]).execute()
+        sb.table("document_chunks").insert([
+            {"project_id": doc["project_id"], "document_id": doc["id"], "position": i, "title": doc["title"], "text": p}
+            for i, p in enumerate(passages, 1)
+        ]).execute()
+        sb.table("project_context").update({"chunk_count": len(passages)}).eq("id", doc["id"]).execute()
+
+
 def main() -> None:
     _load_env()
     sb = _client()
@@ -114,6 +130,8 @@ def main() -> None:
         if not rows:
             continue
         sb.table(table).upsert(rows, on_conflict="id").execute()
+        if table == "project_context":
+            _make_searchable(sb, rows)
         print(f"  + {table}: {len(rows)} rows upserted")
 
     print("\nDone. Open the frontend → /projects to see them.")

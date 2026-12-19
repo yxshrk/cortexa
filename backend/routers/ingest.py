@@ -1,20 +1,19 @@
-"""POST /ingest/hyperspell — mirror Slack/Drive/Notion items, embed, upsert.
+"""POST /ingest/hyperspell: copy Slack, Drive and Notion into Postgres.
 
-Mirror-first: for each connected source we page ``memories.list(source=...,
-status="completed")`` and then ``memories.get`` each item to extract full text.
-This is the durable mirror — every completed resource Hyperspell knows about
-ends up in ``project_context`` (modulo the per-source page cap).
+For each source: list what Hyperspell has, fetch the documents, split the new
+and changed ones into passages, embed those and save them. Unchanged documents
+are skipped, and documents deleted at the source are removed here.
 
-We also fold in a small ranked supplement via ``memories.search`` so any items
-the ranker considers especially relevant to "latest planning context" are
-prioritized for re-embedding even if the list page would have missed them.
-Items that show up in both pulls collapse on (project_id, source, external_id).
+A source that fails is reported and the others carry on. If every source fails,
+the run ends in ``error``: "nothing to sync" must mean just that.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -24,22 +23,15 @@ from pydantic import BaseModel
 from supabase import Client
 
 from dependencies import User, get_current_user, get_supabase
-from services import access, embeddings, hyperspell, progress, runs, supabase_writer
+from services import access, chunks, embeddings, hyperspell, progress, runs, supabase_writer
+from services.llm import EmitFn
 
 router = APIRouter(prefix="/ingest", tags=["ingest"])
 log = logging.getLogger(__name__)
 
-# Coarse phase weights so the bar advances smoothly during a run. The chunking
-# itself is CPU-cheap; the slow bits are network (Hyperspell pulls + OpenAI
-# embed + Supabase upsert), so phase-based percent tracks user-perceived time.
-PCT_LOAD_START = 5
-PCT_LOAD_END = 55
-PCT_EMBED_START = 60
-PCT_EMBED_END = 80
-PCT_UPSERT_END = 95
-PCT_DONE = 100
-
-
+PCT_START = 5
+PCT_END = 95
+SNIPPET_CHARS = 500
 RUN_KIND = "ingest"
 
 
@@ -81,41 +73,36 @@ def delete_project_context_document(
     return DeleteDocumentResponse(deleted=True, id=document_id)
 
 
-class IngestResponse(BaseModel):
-    upserted: int
-    inserted: int
-    updated: int
-    by_source: dict[str, int]
-    errors: dict[str, str] = {}  # {db_source: error_message} for sources that failed
-    write_errors: int = 0  # per-row failures during the supabase write step
-    metrics: dict[str, Any] = {}
+# At most this many documents per source. A source with more says so in the trace.
+MAX_DOCUMENTS = 500
+# Documents written at once. Each is one embedding call and one transaction.
+SAVE_CONCURRENCY = 4
+
+SOURCES: tuple[str, ...] = tuple(sorted(hyperspell.HS_TO_DB_SOURCE.values()))
 
 
-# Mirror cap: at most this many resources per source per ingest run. Keeps
-# memories.get fan-out bounded and avoids embedding multi-thousand-row dumps
-# on a single demo machine.
-PER_SOURCE_MIRROR_CAP = 100
+@dataclass
+class SourceResult:
+    source: str
+    new: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    removed: int = 0
+    failed: int = 0
+    passages: int = 0
+    error: str | None = None
+    notes: list[str] = field(default_factory=list)
 
-# Optional ranked supplement: a small ranking-biased pull that runs alongside
-# the mirror. Set to 0 to disable; small enough that mirror dedup absorbs it.
-PER_SOURCE_RANKED_SUPPLEMENT_K = 8
-RANKED_SUPPLEMENT_QUERY = (
-    "latest project planning context, decisions, blockers, design docs, "
-    "discussions, tasks, bug reports"
-)
+    @property
+    def documents(self) -> int:
+        return self.new + self.updated + self.unchanged
 
-# Sources we mirror into project_context. Derived from the canonical
-# Hyperspell↔DB mapping so we never iterate sources Hyperspell doesn't expose.
-# Currently: ('drive', 'notion', 'slack'). Gmail is in our DB enum but not
-# in Hyperspell's integration list; github is code_refs-only, not mirrored.
-DB_SOURCES: tuple[str, ...] = tuple(sorted(hyperspell.HS_TO_DB_SOURCE.values()))
-
-
-def _item_dedup_key(it: Any) -> tuple[str, str]:
-    """Within a single ingest run, prefer external_id; fall back to content hash."""
-    if it.external_id:
-        return (it.source, f"ext:{it.external_id}")
-    return (it.source, "hash:" + hashlib.sha256(it.full_text.encode("utf-8")).hexdigest())
+    def summary(self) -> str:
+        if self.error:
+            return f"{self.source}: failed ({self.error})"
+        parts = [f"{self.new} new", f"{self.updated} updated", f"{self.unchanged} unchanged"]
+        parts += [f"{n} {what}" for n, what in ((self.removed, "removed"), (self.failed, "failed")) if n]
+        return f"{self.source}: " + ", ".join([*parts, *self.notes])
 
 
 @router.post(
@@ -199,7 +186,7 @@ async def _run_ingest_pipeline_safe(
                 "phase": "load",
                 "kind": "start",
                 "message": "Ingest starting",
-                "percent": PCT_LOAD_START,
+                "percent": PCT_START,
             }
         )
         await asyncio.wait_for(
@@ -232,235 +219,131 @@ async def _run_ingest_pipeline_safe(
 
 
 async def _run_ingest_pipeline(
-    *,
-    sb: Client,
-    project_id: str,
-    run_id: str,
-    hyperspell_user_id: str,
-    emit,
+    *, sb: Client, project_id: str, run_id: str, hyperspell_user_id: str, emit: EmitFn
 ) -> None:
-    async def _mirror(db_src: str) -> list[Any]:
-        return await hyperspell.list_and_fetch(
-            hyperspell_user_id=hyperspell_user_id,
-            db_source=db_src,
-            max_items=PER_SOURCE_MIRROR_CAP,
-        )
-
-    async def _supplement(db_src: str) -> list[Any]:
-        if PER_SOURCE_RANKED_SUPPLEMENT_K <= 0:
-            return []
-        return await hyperspell.search(
-            hyperspell_user_id=hyperspell_user_id,
-            query=RANKED_SUPPLEMENT_QUERY,
-            db_sources=[db_src],
-            k=PER_SOURCE_RANKED_SUPPLEMENT_K,
-        )
-
-    async def _pull(db_src: str) -> tuple[str, list[Any], str | None, dict[str, int]]:
-        try:
-            mirror_items, supp_items = await asyncio.gather(
-                _mirror(db_src), _supplement(db_src), return_exceptions=False
-            )
-        except RuntimeError as e:
-            return db_src, [], f"sdk/key: {e}", {
-                "mirror_count": 0, "supplement_count": 0, "deduped_within_source": 0,
-            }
-        except Exception as e:  # noqa: BLE001
-            log.warning("ingest pull failed for %s: %s", db_src, e)
-            return db_src, [], f"{type(e).__name__}: {e}", {
-                "mirror_count": 0, "supplement_count": 0, "deduped_within_source": 0,
-            }
-
-        seen: set[tuple[str, str]] = set()
-        merged: list[Any] = []
-        for it in mirror_items + supp_items:
-            key = _item_dedup_key(it)
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append(it)
-        return db_src, merged, None, {
-            "mirror_count": len(mirror_items),
-            "supplement_count": len(supp_items),
-            "deduped_within_source": (len(mirror_items) + len(supp_items)) - len(merged),
-        }
-
-    # ── load (parallel pull, emit per-source as they finish) ────────────────
-    pull_tasks = {asyncio.create_task(_pull(s)): s for s in DB_SOURCES}
-    completed = 0
-    total_sources = len(DB_SOURCES)
-    all_items: list[Any] = []
-    by_source: dict[str, int] = {}
-    errors: dict[str, str] = {}
-    source_pull_stats: dict[str, dict[str, int]] = {}
-
-    pull_span = max(1, PCT_LOAD_END - PCT_LOAD_START)
-    for fut in asyncio.as_completed(list(pull_tasks.keys())):
-        db_src, items, err, pull_stats = await fut
-        completed += 1
-        source_pull_stats[db_src] = pull_stats
-        if err:
-            errors[db_src] = err
-        if items:
-            by_source[db_src] = len(items)
-            all_items.extend(items)
-        pct = PCT_LOAD_START + int(pull_span * (completed / total_sources))
+    results: list[SourceResult] = []
+    syncs = [_sync_source(sb, project_id, hyperspell_user_id, source) for source in SOURCES]
+    for done in asyncio.as_completed(syncs):
+        result = await done
+        results.append(result)
         await emit(
             {
                 "phase": "load",
-                "kind": "progress",
-                "message": (
-                    f"Pulled {db_src}: {len(items)} item{'' if len(items) == 1 else 's'}"
-                    + (f" — {err}" if err else "")
-                ),
-                "percent": pct,
-                "extra": {
-                    "source": db_src,
-                    "items": len(items),
-                    "completed_sources": completed,
-                    "total_sources": total_sources,
-                    "running_total": len(all_items),
-                },
+                "kind": "error" if result.error else "progress",
+                "message": result.summary(),
+                "percent": PCT_START + (PCT_END - PCT_START) * len(results) // len(SOURCES),
+                "extra": {"source": result.source, "items": result.documents},
             }
         )
 
-    await emit(
-        {
-            "phase": "load",
-            "kind": "end",
-            "message": f"Loaded {len(all_items)} document{'' if len(all_items) == 1 else 's'} across {len(by_source)} source{'' if len(by_source) == 1 else 's'}",
-            "percent": PCT_LOAD_END,
-            "extra": {"documents": len(all_items), "by_source": by_source, "errors": errors},
-        }
-    )
+    if all(r.error for r in results):
+        raise RuntimeError("; ".join(r.summary() for r in results))
 
-    if not all_items:
-        await asyncio.to_thread(runs.finish_run, sb, run_id)
-        await emit(
-            {
-                "phase": "finalize",
-                "kind": "end",
-                "message": "Nothing to embed — connect a source and try again.",
-                "percent": PCT_DONE,
-                "extra": {"errors": errors},
-            }
-        )
-        return
-
-    # ── embed (single batched call; chunk-aware representations) ────────────
-    await emit(
-        {
-            "phase": "embed",
-            "kind": "start",
-            "message": f"Chunking + embedding {len(all_items)} document{'' if len(all_items) == 1 else 's'}",
-            "percent": PCT_EMBED_START,
-        }
-    )
-    texts = [hyperspell.build_embedding_text(it.full_text) for it in all_items]
-    try:
-        vectors = await embeddings.embed_many(texts)
-    except Exception as e:
-        await emit({"phase": "embed", "kind": "error", "message": f"Embedding failed: {e}"})
-        raise
-
-    # Build chunking stats while the embedding response is still warm.
-    row_text_stats: list[dict[str, Any]] = []
-    for it, emb_text in zip(all_items, texts, strict=True):
-        stats = hyperspell.chunking_stats(it.full_text, emb_text)
-        stats["source"] = it.source
-        stats["snippet_chars"] = len((it.snippet or "")[:500])
-        row_text_stats.append(stats)
-
-    chunks_total = sum(int(r["chunk_count_total"]) for r in row_text_stats)
-    chunks_selected = sum(int(r["chunk_count_selected"]) for r in row_text_stats)
-    chunks_selected_ratio = round(chunks_selected / max(1, chunks_total), 3)
-
-    await emit(
-        {
-            "phase": "embed",
-            "kind": "end",
-            "message": (
-                f"Embedded {len(all_items)} doc{'' if len(all_items) == 1 else 's'} · "
-                f"{chunks_selected}/{chunks_total} chunks selected ({int(chunks_selected_ratio * 100)}%)"
-            ),
-            "percent": PCT_EMBED_END,
-            "extra": {
-                "documents": len(all_items),
-                "chunks_total": chunks_total,
-                "chunks_selected_total": chunks_selected,
-                "chunks_selected_ratio": chunks_selected_ratio,
-            },
-        }
-    )
-
-    # ── upsert ───────────────────────────────────────────────────────────────
-    rows: list[dict[str, Any]] = []
-    for it, vec in zip(all_items, vectors, strict=True):
-        content_hash = hashlib.sha256(it.full_text.encode("utf-8")).hexdigest()
-        rows.append(
-            {
-                "project_id": project_id,
-                "source": it.source,
-                "external_id": it.external_id,
-                "title": it.title,
-                "snippet": hyperspell.build_snippet(it.snippet or it.full_text) or None,
-                "full_text": it.full_text,
-                "content_hash": content_hash,
-                "author": it.author,
-                "ref_url": it.ref_url,
-                "source_created_at": it.source_created_at,
-                "source_updated_at": it.source_updated_at,
-                "embedding": vec,
-            }
-        )
-        # ts drives the weekly window and recency ranking, so it should be when
-        # the document changed, not when we happened to ingest it. Undated
-        # documents keep the insert default (first-seen time) and are never
-        # re-dated on later syncs.
-        if doc_ts := (it.source_updated_at or it.source_created_at):
-            rows[-1]["ts"] = doc_ts
-
-    await emit(
-        {
-            "phase": "upsert",
-            "kind": "start",
-            "message": f"Writing {len(rows)} row{'' if len(rows) == 1 else 's'} to project_context",
-            "percent": PCT_EMBED_END,
-        }
-    )
-    counts = await asyncio.to_thread(supabase_writer.upsert_project_context, sb, rows)
-    await emit(
-        {
-            "phase": "upsert",
-            "kind": "end",
-            "message": (
-                f"Wrote {counts['inserted']} new + {counts['updated']} updated"
-                + (f" · {counts['errors']} errors" if counts.get("errors") else "")
-            ),
-            "percent": PCT_UPSERT_END,
-            "extra": counts,
-        }
-    )
-
-    # ── finalize ─────────────────────────────────────────────────────────────
-    metrics = _build_ingest_metrics(row_text_stats, source_pull_stats, errors)
-    await asyncio.to_thread(runs.finish_run, sb, run_id)
+    total = {k: sum(getattr(r, k) for r in results) for k in ("new", "updated", "unchanged", "removed", "failed")}
+    if any(total.values()):
+        message = "Done. " + ", ".join(f"{n} {what}" for what, n in total.items() if n or what == "new")
+    else:
+        message = "Nothing to sync yet. Connect a source, or give Hyperspell time to index it."
+    # Before the run is marked finished: the UI reads the result from this event
+    # as soon as it sees a finished run.
     await emit(
         {
             "phase": "finalize",
             "kind": "end",
-            "message": (
-                f"Done. {counts['inserted'] + counts['updated']} synced "
-                f"({counts['inserted']} new, {counts['updated']} updated)"
-            ),
-            "percent": PCT_DONE,
+            "message": message,
+            "percent": 100,
             "extra": {
-                "by_source": by_source,
-                "metrics": metrics,
-                "counts": counts,
+                "by_source": {r.source: r.documents for r in results if r.documents},
+                "errors": {r.source: r.error for r in results if r.error},
+                "notes": [f"{r.source}: {n}" for r in results if not r.error for n in r.notes],
+                "counts": {"inserted": total["new"], "updated": total["updated"],
+                           "unchanged": total["unchanged"], "removed": total["removed"], "errors": total["failed"]},
+                "passages": sum(r.passages for r in results),
             },
         }
     )
+    await asyncio.to_thread(runs.finish_run, sb, run_id)
+
+
+async def _sync_source(sb: Client, project_id: str, hyperspell_user_id: str, source: str) -> SourceResult:
+    result = SourceResult(source)
+    try:
+        listing = await hyperspell.list_source(
+            hyperspell_user_id=hyperspell_user_id, db_source=source, max_items=MAX_DOCUMENTS
+        )
+        stored = await asyncio.to_thread(supabase_writer.document_hashes, sb, project_id, source)
+        ready = [r for r in listing.resources if r.status in (None, "completed")]
+        fetched = await hyperspell.fetch_documents(hyperspell_user_id=hyperspell_user_id, resources=ready)
+        items, result.failed = fetched.items, fetched.failed
+        if result.failed and not items:
+            raise RuntimeError(f"none of its {result.failed} documents could be read")
+        if stored and fetched.empty and not items:
+            # More likely the format changed than that everyone emptied everything.
+            raise RuntimeError(f"all {len(fetched.empty)} of its documents came back empty")
+        if not listing.complete:
+            result.notes.append(f"only the first {MAX_DOCUMENTS} were synced")
+
+        slots = asyncio.Semaphore(SAVE_CONCURRENCY)
+
+        async def save(item: hyperspell.HyperspellItem) -> None:
+            content_hash = _content_hash(item)
+            if stored.get(item.external_id) == content_hash:
+                result.unchanged += 1
+                return
+            async with slots:
+                try:
+                    is_new, passages = await _save(sb, project_id, item, content_hash)
+                except Exception as e:  # noqa: BLE001 — one bad document shouldn't lose the rest
+                    log.warning("saving %s %s failed: %s", source, item.external_id, e)
+                    result.failed += 1
+                    result.notes = [f"last error: {e}"[:200]]
+                    return
+            result.passages += passages
+            if is_new:
+                result.new += 1
+            else:
+                result.updated += 1
+
+        await asyncio.gather(*(save(i) for i in items))
+        if result.failed and not result.documents:
+            raise RuntimeError(", ".join(result.notes) or "no document could be saved")
+
+        # Remove documents whose text was cleared, and those that are gone. Only
+        # a complete list can show the second. An empty list more likely means
+        # the account was disconnected, so keep the documents.
+        gone = stored.keys() & fetched.empty
+        if listing.complete and listing.resources:
+            gone |= stored.keys() - {r.resource_id for r in listing.resources}
+        await asyncio.to_thread(supabase_writer.delete_documents, sb, project_id, source, sorted(gone))
+        result.removed = len(gone)
+    except Exception as e:  # noqa: BLE001 — reported per source
+        log.warning("syncing %s failed for project %s: %s", source, project_id, e)
+        result.error = f"{e or type(e).__name__}"[:200]
+    return result
+
+
+def _content_hash(item: hyperspell.HyperspellItem) -> str:
+    """Changes whenever anything we store changes."""
+    return hashlib.sha256(json.dumps(asdict(item), sort_keys=True).encode()).hexdigest()
+
+
+async def _save(
+    sb: Client, project_id: str, item: hyperspell.HyperspellItem, content_hash: str
+) -> tuple[bool, int]:
+    passages = chunks.split(item.full_text)
+    # The title tells a passage from the middle of a document what it is about.
+    vectors = await embeddings.embed_many([f"{item.title or ''}\n\n{p}".strip() for p in passages])
+    document = {
+        **asdict(item),
+        "project_id": project_id,
+        "content_hash": content_hash,
+        "snippet": " ".join(item.full_text.split())[:SNIPPET_CHARS],
+        # When the document changed, not when we fetched it: the weekly plan
+        # reads the last seven days by this.
+        "ts": item.source_updated_at or item.source_created_at,
+    }
+    rows = [{"text": p, "embedding": v} for p, v in zip(passages, vectors, strict=True)]
+    return await asyncio.to_thread(supabase_writer.save_document, sb, document, rows), len(passages)
 
 
 def _insert_run(sb: Client, project_id: str, started_at: str) -> str:
@@ -483,56 +366,3 @@ def _insert_run(sb: Client, project_id: str, started_at: str) -> str:
     if not rows or not rows[0].get("id"):
         raise RuntimeError("generation_runs insert returned no id")
     return str(rows[0]["id"])
-
-
-def _build_ingest_metrics(
-    row_text_stats: list[dict[str, Any]],
-    source_pull_stats: dict[str, dict[str, int]],
-    errors: dict[str, str],
-) -> dict[str, Any]:
-    if not row_text_stats:
-        return {
-            "documents_total": 0,
-            "sources_with_errors": len(errors),
-            "by_source_pull": source_pull_stats,
-        }
-
-    full_total = sum(int(r["full_chars"]) for r in row_text_stats)
-    emb_total = sum(int(r["embedding_chars"]) for r in row_text_stats)
-    truncated = sum(1 for r in row_text_stats if bool(r["truncated_for_embedding"]))
-    short_rows = sum(1 for r in row_text_stats if int(r["full_chars"]) < 120)
-    total_chunks = sum(int(r["chunk_count_total"]) for r in row_text_stats)
-    selected_chunks = sum(int(r["chunk_count_selected"]) for r in row_text_stats)
-
-    by_source: dict[str, dict[str, Any]] = {}
-    for src in sorted({str(r["source"]) for r in row_text_stats}):
-        src_rows = [r for r in row_text_stats if r["source"] == src]
-        src_full = sum(int(r["full_chars"]) for r in src_rows)
-        src_emb = sum(int(r["embedding_chars"]) for r in src_rows)
-        src_trunc = sum(1 for r in src_rows if bool(r["truncated_for_embedding"]))
-        src_chunks_total = sum(int(r["chunk_count_total"]) for r in src_rows)
-        src_chunks_selected = sum(int(r["chunk_count_selected"]) for r in src_rows)
-        by_source[src] = {
-            "rows": len(src_rows),
-            "avg_full_chars": round(src_full / len(src_rows), 1),
-            "avg_embedding_chars": round(src_emb / len(src_rows), 1),
-            "avg_chunks_total": round(src_chunks_total / len(src_rows), 2),
-            "avg_chunks_selected": round(src_chunks_selected / len(src_rows), 2),
-            "truncated_rows": src_trunc,
-            "short_rows": sum(1 for r in src_rows if int(r["full_chars"]) < 120),
-        }
-
-    return {
-        "documents_total": len(row_text_stats),
-        "embedding_chars_total": emb_total,
-        "embedding_chars_avg": round(emb_total / len(row_text_stats), 1),
-        "full_text_chars_avg": round(full_total / len(row_text_stats), 1),
-        "chunks_total": total_chunks,
-        "chunks_selected_total": selected_chunks,
-        "chunks_selected_ratio": round(selected_chunks / max(1, total_chunks), 3),
-        "truncated_for_embedding_rows": truncated,
-        "short_rows_under_120_chars": short_rows,
-        "sources_with_errors": len(errors),
-        "by_source_pull": source_pull_stats,
-        "by_source_text": by_source,
-    }

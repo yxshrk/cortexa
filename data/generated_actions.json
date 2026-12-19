@@ -12,8 +12,8 @@
       "labels": ["bug", "auth", "browser-compat", "p1"],
       "description": "## What\nSafari 17 drops the auth cookie on the redirect from mail.acme-co.com → app.acme-co.com.\n\n## Why\nAuth cookie does not set Secure or SameSite=None. WebKit's cross-site cookie rules require both.\n\n## Repro\n1. Click magic link in mail.acme-co.com on Safari 17 (private mode, 100% repro).\n2. Lands on app.acme-co.com.\n3. Bounces back to /login because session cookie is not attached.\n\n## Customers blocked\n- Northwind ($200k ARR) — pilot at risk\n- Beacon ($90k ARR) — escalated 2026-05-05\n- 3+ SMB tickets in #bugs since 2026-05-04\n\n## Acceptance\n- [ ] src/auth/redirect.ts sets Secure=true, SameSite=None on the auth cookie.\n- [ ] WebKit Playwright test exercising the cross-subdomain redirect added to CI.\n- [ ] Verified zero Safari login tickets after 48h in prod.\n\n## Refs\n- Slack #bugs root cause: https://acme-co.slack.com/archives/C012ABC34/p1714928400000900\n- Auth Architecture Review: https://docs.google.com/document/d/1aB3cD4eF_auth_architecture_review\n- Feb 2026 postmortem (this regression was already an action item): https://www.notion.so/acme-co/postmortem-safari-feb2026-9f8e7d6c5b4a"
     },
-    "status": "executed",
-    "external_url": "https://linear.app/acme-co/issue/ENG-2418",
+    "status": "draft",
+    "external_url": null,
     "created_at": "2026-05-09T17:33:18Z"
   },
   {
