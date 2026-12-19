@@ -22,14 +22,16 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from supabase import Client
 
-from dependencies import get_supabase, require_demo_token
-from services import hyperspell, supabase_writer
+from dependencies import User, get_current_user, get_supabase
+from services import access, hyperspell, supabase_writer
 
 router = APIRouter(prefix="/memories", tags=["memories"])
 log = logging.getLogger(__name__)
 
 
-def _resolve_user_id(sb: Client, project_id: str, *, provision: bool = True) -> str:
+def _resolve_user_id(
+    sb: Client, user: User, project_id: str, *, provision: bool = True
+) -> str:
     """Resolve project → hyperspell_user_id.
 
     `provision=True` (default) lazily provisions on first call — used by
@@ -37,9 +39,7 @@ def _resolve_user_id(sb: Client, project_id: str, *, provision: bool = True) -> 
     call for a project. `provision=False` is for read-only endpoints that
     must not write to the project row.
     """
-    project = supabase_writer.get_project(sb, project_id)
-    if not project:
-        raise HTTPException(404, f"project {project_id} not found")
+    project = access.require_project(sb, user, project_id)
     user_id = project.get("hyperspell_user_id")
     if not user_id:
         if not provision:
@@ -64,11 +64,14 @@ class AddBody(BaseModel):
 
 @router.post(
     "/add",
-    dependencies=[Depends(require_demo_token)],
     summary="Push arbitrary text into the project's Hyperspell vault",
 )
-async def add_memory(body: AddBody, sb: Client = Depends(get_supabase)) -> dict[str, Any]:
-    user_id = _resolve_user_id(sb, body.projectId)
+async def add_memory(
+    body: AddBody,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
+) -> dict[str, Any]:
+    user_id = _resolve_user_id(sb, user, body.projectId)
     try:
         return await hyperspell.memory_add(
             hyperspell_user_id=user_id,
@@ -85,7 +88,6 @@ async def add_memory(body: AddBody, sb: Client = Depends(get_supabase)) -> dict[
 # ─── POST /memories/upload ────────────────────────────────────────────────────
 @router.post(
     "/upload",
-    dependencies=[Depends(require_demo_token)],
     summary="Upload a file to the project's Hyperspell vault",
 )
 async def upload_memory(
@@ -96,9 +98,10 @@ async def upload_memory(
         default=None,
         description="Optional JSON-encoded metadata string (Hyperspell expects a string here).",
     ),
+    user: User = Depends(get_current_user),
     sb: Client = Depends(get_supabase),
 ) -> dict[str, Any]:
-    user_id = _resolve_user_id(sb, projectId)
+    user_id = _resolve_user_id(sb, user, projectId)
     content = await file.read()
     if not content:
         raise HTTPException(400, "uploaded file is empty")
@@ -127,9 +130,13 @@ async def upload_memory(
     "/status",
     summary="Per-provider indexing progress for the project",
 )
-async def status(projectId: str, sb: Client = Depends(get_supabase)) -> dict[str, Any]:
+async def status(
+    projectId: str,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
+) -> dict[str, Any]:
     # Read-only endpoint MUST NOT write to projects.hyperspell_user_id.
-    user_id = _resolve_user_id(sb, projectId, provision=False)
+    user_id = _resolve_user_id(sb, user, projectId, provision=False)
     try:
         return await hyperspell.memory_status(user_id)
     except Exception as e:
@@ -147,13 +154,14 @@ class WebCrawlBody(BaseModel):
 
 @router.post(
     "/web-crawl",
-    dependencies=[Depends(require_demo_token)],
     summary="Recursively crawl a URL into Hyperspell (source = web_crawler)",
 )
 async def web_crawl(
-    body: WebCrawlBody, sb: Client = Depends(get_supabase)
+    body: WebCrawlBody,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
 ) -> dict[str, Any]:
-    user_id = _resolve_user_id(sb, body.projectId)
+    user_id = _resolve_user_id(sb, user, body.projectId)
     try:
         return await hyperspell.web_crawl(
             hyperspell_user_id=user_id,
@@ -191,13 +199,14 @@ class SessionBody(BaseModel):
 
 @router.post(
     "/session",
-    dependencies=[Depends(require_demo_token)],
     summary="Store a meeting transcript / agent trace in Hyperspell",
 )
 async def add_session(
-    body: SessionBody, sb: Client = Depends(get_supabase)
+    body: SessionBody,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
 ) -> dict[str, Any]:
-    user_id = _resolve_user_id(sb, body.projectId)
+    user_id = _resolve_user_id(sb, user, body.projectId)
     try:
         return await hyperspell.session_add(
             hyperspell_user_id=user_id,

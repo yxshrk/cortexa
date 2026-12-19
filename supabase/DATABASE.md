@@ -25,6 +25,10 @@ erDiagram
   GENERATION_RUNS ||--o{ PLAN_ITEMS : produced
   GENERATION_RUNS ||--o{ GENERATED_ACTIONS : produced
   PLAN_ITEMS ||--o{ GENERATED_ACTIONS : drafts
+
+  PROJECTS ||--o{ PROJECT_MEMBERS : has
+  PROJECTS ||--o| PROJECT_REPOSITORIES : "fixes go to"
+  GITHUB_ACCOUNTS ||--o{ GITHUB_REPO_GRANTS : "can push to"
 ```
 
 `meetingId` in the frontend is `meetings.id`. It is an internal Supabase UUID, not a Google Meet ID. For the demo, Jin should select the latest `meetings` row with `status = 'live'` for the project, or use a pre-seeded row titled `Demo Standup`.
@@ -35,13 +39,17 @@ erDiagram
 |---|---|---|---|
 | `projects` | Project records | Seed/admin | Project list and header |
 | `meetings` | Internal meeting sessions | Seed/Jin/Yudong setup | Provides `meetingId` for `VoiceAgent` |
-| `meeting_notes` | Structured voice-agent notes with optional `embedding vector(1536)` | Yudong with anon key | Inputs tab and vector search |
-| `meeting_transcript_chunks` | Raw transcript audit chunks | Yudong with anon key | Optional/debug trail |
+| `meeting_notes` | Structured voice-agent notes with optional `embedding vector(1536)` | Voice client, as the signed-in user | Inputs tab and vector search |
+| `meeting_transcript_chunks` | Raw transcript audit chunks | Voice client, as the signed-in user | Optional/debug trail |
 | `project_context` | Hyperspell context from Slack, Drive, Notion, Gmail with optional `embedding vector(1536)` | Yash service role | Inputs tab and vector search |
 | `knowledge_documents` | Weekly synthesis: summary, themes, decisions, blockers, open questions | Yash service role | Knowledge Doc tab |
 | `generation_runs` | `/plan/generate` status and idempotency | Yash service role | Header status pill |
 | `plan_items` | Categorized work items: `bug_fix`, `new_feature`, `maintenance` | Yash service role | Knowledge Doc tab |
-| `generated_actions` | Linear, GitHub PR, and Devin action drafts | Yash service role | Actions tab |
+| `generated_actions` | Linear, GitHub PR, and Devin action drafts, with live `progress` and `error` | Yash service role | Actions tab |
+| `project_members` | Who belongs to which project | Backend | Decides what RLS shows |
+| `github_accounts` | Each user's connected GitHub identity (no token) | Backend | None, via `/github/status` |
+| `github_repo_grants` | Repositories each user can push to, as GitHub reported them | Backend | None, via `/github/status` |
+| `project_repositories` | The one repository a project's fixes go to | Backend | None, via `/github/status` |
 
 ## Supabase ↔ Hyperspell role split
 
@@ -110,18 +118,18 @@ Subscribe with `project_id=eq.<projectId>` where the table has `project_id`:
 
 RLS is enabled on all v2 app tables.
 
-Demo policy:
-
-- `anon` can `SELECT` all demo tables.
-- `anon` can `INSERT` only into `meeting_notes` and `meeting_transcript_chunks`.
+- `anon` can do nothing.
+- A signed-in user can `SELECT` rows in projects they belong to (`project_members`), and `INSERT` only into `meeting_notes` and `meeting_transcript_chunks` for those projects.
 - Browser code should not update rows directly.
-- FastAPI uses `SUPABASE_SERVICE_ROLE_KEY` for backend-owned writes and updates.
+- FastAPI uses `SUPABASE_SERVICE_ROLE_KEY`, which bypasses RLS, and checks membership itself on every request.
+- `github_accounts`, `github_repo_grants` and `project_repositories` are backend-only.
 
 Update flows should go through FastAPI:
 
 - `/ingest/hyperspell` writes `project_context`.
 - `/plan/generate` writes `generation_runs`, `knowledge_documents`, `plan_items`, and `generated_actions`.
 - `/actions/{id}/execute` updates `generated_actions`.
+- `/github/*` writes the GitHub tables, `/projects` creates a project with its owner.
 
 ## Environment
 

@@ -1,10 +1,11 @@
 "use client";
 
-import { use, useState } from "react";
+import { use, useEffect, useState } from "react";
 import Link from "next/link";
 import CompanyKnowledgeTab from "./_tabs/CompanyKnowledgeTab";
 import KnowledgeDocTab from "./_tabs/KnowledgeDocTab";
 import ActionsTab from "./_tabs/ActionsTab";
+import { supabase } from "@/lib/supabase";
 
 type Tab = "knowledge_inputs" | "knowledge_doc" | "actions";
 
@@ -41,6 +42,23 @@ const SECTIONS: {
 export default function ProjectPage({ params }: { params: Promise<{ id: string }> }) {
   const { id: projectId } = use(params);
   const [tab, setTab] = useState<Tab>("knowledge_inputs");
+  // GitHub sends people back to a specific tab.
+  useEffect(() => {
+    const wanted = new URLSearchParams(window.location.search).get("tab");
+    const section = SECTIONS.find((s) => s.id === wanted);
+    if (section) setTab(section.id);
+  }, []);
+
+  const [name, setName] = useState("");
+  useEffect(() => {
+    void supabase
+      .from("projects")
+      .select("name")
+      .eq("id", projectId)
+      .maybeSingle()
+      .then(({ data, error }) => setName(data?.name ?? (error ? projectId.slice(0, 8) : "Not found")));
+  }, [projectId]);
+
   const active = SECTIONS.find((section) => section.id === tab) ?? SECTIONS[0];
 
   return (
@@ -57,7 +75,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           <div className="mb-8">
             <div className="text-[10px] font-semibold uppercase tracking-[0.16em] text-ink-400">Project</div>
             <div className="mt-1 truncate text-[17px] font-semibold tracking-[-0.2px] text-ink-900" title={projectId}>
-              {projectId.slice(0, 8)}
+              {name || "\u00a0"}
             </div>
           </div>
 

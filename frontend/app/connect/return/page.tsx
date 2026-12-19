@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { FASTAPI_URL, authHeaders } from "@/lib/supabase";
+import { apiFetch, FASTAPI_URL } from "@/lib/api";
 
 type State =
   | { kind: "working"; msg: string }
@@ -48,9 +48,8 @@ export default function ConnectReturnPage() {
       }
 
       try {
-        const r = await fetch(`${FASTAPI_URL}/ingest/hyperspell`, {
+        const r = await apiFetch("/ingest/hyperspell", {
           method: "POST",
-          headers: authHeaders(),
           body: JSON.stringify({ projectId }),
         });
         if (!r.ok) {
@@ -58,13 +57,13 @@ export default function ConnectReturnPage() {
           const detail = extractDetail(text) || r.statusText;
           const headline =
             r.status === 401
-              ? "Backend rejected demo token"
+              ? "You're signed out"
               : r.status >= 500
                 ? "Backend error during ingest"
                 : `Ingest failed (${r.status})`;
           const hint =
             r.status === 401
-              ? "Set NEXT_PUBLIC_DEMO_TOKEN to match the backend's DEMO_TOKEN, then reload."
+              ? "Sign in again, then reconnect."
               : null;
           setState({ kind: "error", headline, detail, hint });
           return;

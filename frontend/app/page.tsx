@@ -1,7 +1,9 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { apiJson } from "@/lib/api";
 import { supabase } from "@/lib/supabase";
 
 type Project = {
@@ -44,8 +46,10 @@ const NAV = [
 export default function ProjectsPage() {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [email, setEmail] = useState("");
 
   useEffect(() => {
+    void supabase.auth.getSession().then(({ data }) => setEmail(data.session?.user.email ?? ""));
     supabase
       .from("projects")
       .select("*")
@@ -98,9 +102,17 @@ export default function ProjectsPage() {
         <div className="px-3 py-3 border-t border-ink-100">
           <div className="flex items-center gap-2.5">
             <div className="h-6 w-6 rounded-full bg-ink-900 flex items-center justify-center shrink-0">
-              <span className="text-[10px] font-semibold text-white">N</span>
+              <span className="text-[10px] font-semibold text-white">
+                {(email[0] ?? "?").toUpperCase()}
+              </span>
             </div>
-            <span className="text-[12px] text-ink-600 truncate">cortexa workspace</span>
+            <span className="min-w-0 flex-1 truncate text-[12px] text-ink-600">{email}</span>
+            <button
+              onClick={() => void supabase.auth.signOut()}
+              className="shrink-0 text-[11px] text-ink-400 hover:text-ink-900"
+            >
+              Sign out
+            </button>
           </div>
         </div>
       </aside>
@@ -131,6 +143,7 @@ export default function ProjectsPage() {
             <p className="mt-0.5 text-[13px] tracking-[-0.078px] text-ink-500">
               Voice + Hyperspell + GPT-5 → reviewed engineering tasks.
             </p>
+            <NewProjectForm />
           </div>
 
           {/* Error */}
@@ -175,7 +188,7 @@ export default function ProjectsPage() {
           {projects && projects.length === 0 && (
             <div className="mx-6 rounded-lg border border-dashed border-ink-200 bg-white p-10 text-center">
               <p className="text-[13px] text-ink-500 mb-1">No projects yet.</p>
-              <p className="text-[12px] text-ink-400">Insert a row in Supabase and refresh.</p>
+              <p className="text-[12px] text-ink-400">Name one above to get started.</p>
             </div>
           )}
 
@@ -233,5 +246,53 @@ export default function ProjectsPage() {
         </main>
       </div>
     </div>
+  );
+}
+
+function NewProjectForm() {
+  const router = useRouter();
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function create(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const project = await apiJson<{ id: string }>("/projects", {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+      router.push(`/projects/${project.id}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={create} className="mt-4 flex flex-wrap items-center gap-2">
+      <input
+        aria-label="New project name"
+        placeholder="New project name"
+        required
+        maxLength={100}
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        className="w-[240px] rounded-md border border-ink-200 bg-white px-3 py-1.5 text-[13px] text-ink-900"
+      />
+      <button
+        disabled={busy || !name.trim()}
+        className="rounded-md bg-ink-900 px-3 py-1.5 text-[12px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+      >
+        Create project
+      </button>
+      {error && (
+        <span role="alert" className="text-[12px] text-rose-700">
+          {error}
+        </span>
+      )}
+    </form>
   );
 }

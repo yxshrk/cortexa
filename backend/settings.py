@@ -28,23 +28,33 @@ class Settings(BaseSettings):
         ),
     )
 
-    # Auth gate for mutating endpoints. REQUIRED — no default — so a
-    # misconfigured deploy can't silently expose a known bearer.
-    demo_token: str = Field(alias="DEMO_TOKEN")
-
     # External APIs (routes that need an unset key fail loudly when called)
     openai_key: str | None = Field(
         default=None,
         validation_alias=AliasChoices("OPENAI_KEY", "OPENAI_API_KEY", "OPENAI_API"),
     )
     hyperspell_key: str | None = Field(default=None, alias="HYPERSPELL_KEY")
-    # Reserved for real executors; services/executors.py is stubbed today.
+    # Claude writes the code fixes (services/code_agent.py). Unset falls back to
+    # whatever credentials the Anthropic SDK finds, e.g. `ant auth login`.
+    anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
+
+    # GitHub App (services/github_app.py). All five or none: see github_configured.
+    github_app_id: str | None = Field(default=None, alias="GITHUB_APP_ID")
+    github_app_slug: str | None = Field(default=None, alias="GITHUB_APP_SLUG")
+    github_client_id: str | None = Field(default=None, alias="GITHUB_CLIENT_ID")
+    github_client_secret: str | None = Field(default=None, alias="GITHUB_CLIENT_SECRET")
+    github_private_key: str | None = Field(
+        default=None,
+        alias="GITHUB_PRIVATE_KEY",
+        description="PEM text; literal \\n sequences are accepted so it fits on one line.",
+    )
+    github_callback_url: str = Field(
+        default="http://localhost:3000/github/callback", alias="GITHUB_CALLBACK_URL"
+    )
+
+    # Reserved: the Linear and Devin executors are still stubs.
     linear_token: str | None = Field(default=None, alias="LINEAR_TOKEN")
     linear_team_id: str | None = Field(default=None, alias="LINEAR_TEAM_ID")
-    github_token: str | None = Field(default=None, alias="GITHUB_TOKEN")
-    github_owner: str | None = Field(default=None, alias="GITHUB_OWNER")
-    github_repo: str | None = Field(default=None, alias="GITHUB_REPO")
-    github_base_branch: str = Field(default="main", alias="GITHUB_BASE_BRANCH")
     devin_token: str | None = Field(default=None, alias="DEVIN_TOKEN")
 
     # App
@@ -59,6 +69,18 @@ class Settings(BaseSettings):
     hyperspell_github_available: bool = Field(
         default=False, alias="HYPERSPELL_GITHUB_AVAILABLE"
     )
+
+    @property
+    def github_configured(self) -> bool:
+        return all(
+            (
+                self.github_app_id,
+                self.github_app_slug,
+                self.github_client_id,
+                self.github_client_secret,
+                self.github_private_key,
+            )
+        )
 
     @property
     def cors_origins_list(self) -> list[str]:

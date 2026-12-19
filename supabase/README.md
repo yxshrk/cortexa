@@ -15,6 +15,9 @@ This directory contains the Project Brain Supabase schema.
   - `20261130120100_append_generation_run_event.sql`: atomic progress-event append
   - `20261130120200_project_context_ts_from_source.sql`: `ts` = document modified time (+ backfill, index)
   - `20261130120300_generated_actions_claimed_at.sql`: claim timestamp so abandoned executions can be released (required by the backend)
+  - `20261218090000_project_members_and_rls.sql`: project membership; members read their own projects, anon reads nothing
+  - `20261218090100_github_integration.sql`: GitHub accounts, repo grants and links; `error`, `progress` and `executed_by` on actions
+- `tests/`: applies all of the above to a real Postgres and checks who can see what
 
 The HNSW rewrite needs **pgvector 0.8+** (iterative index scans keep the per-project filter from starving results). On older pgvector it leaves the exact-scan function in place and raises a notice; upgrade the extension and re-run it.
 
@@ -54,6 +57,40 @@ The v2 schema adds these tables to `supabase_realtime`:
 
 ## RLS
 
-The v2 schema enables RLS. It allows anonymous reads for the demo UI and anonymous inserts only into `meeting_notes` and `meeting_transcript_chunks`.
+- **anon** (signed out) can do nothing.
+- **authenticated** can read the projects they are members of, and everything in them. They can insert only into `meeting_notes` and `meeting_transcript_chunks`, for meetings in those projects.
+- **service_role** (the backend) bypasses RLS and checks membership itself.
+- The GitHub tables are backend-only.
 
 `meetingId` in frontend code means the internal Supabase `meetings.id`, not a Google Meet identifier.
+
+### Claiming existing projects
+
+Projects created before logins existed have no members, so nobody can see them. Sign in once so your user exists, then run this in the SQL editor:
+
+```sql
+insert into project_members (project_id, user_id, role)
+select p.id, u.id, 'owner'
+from projects p, auth.users u
+where u.email = 'you@example.com'
+  and not exists (select 1 from project_members m where m.project_id = p.id);
+```
+
+This also applies after `python data/seed.py`, which creates the demo project without a member.
+
+### Adding a teammate
+
+They sign in once, then:
+
+```sql
+insert into project_members (project_id, user_id)
+select '<project id>', id from auth.users where email = 'teammate@example.com';
+```
+
+## Tests
+
+```bash
+DATABASE_URL=postgresql://postgres@localhost:5432/postgres pytest supabase/tests
+```
+
+Needs a Postgres server with pgvector. The tests create and drop their own database.

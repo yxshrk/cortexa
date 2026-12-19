@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from dependencies import get_supabase
 from routers import context
 from services import embeddings, hyperspell, meeting_note_embeddings
+from tests.conftest import AUTH
 
 
 def _row(**kw):
@@ -95,7 +96,7 @@ def client(sb, monkeypatch):
     app = FastAPI()
     app.include_router(context.router)
     app.dependency_overrides[get_supabase] = lambda: sb
-    return TestClient(app)
+    return TestClient(app, headers=AUTH)
 
 
 def test_slow_hyperspell_cannot_stall_the_answer(client, monkeypatch):

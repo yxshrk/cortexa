@@ -9,8 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from supabase import Client
 
-from dependencies import get_supabase, require_demo_token
-from services import hyperspell, supabase_writer
+from dependencies import User, get_current_user, get_supabase
+from services import access, hyperspell, supabase_writer
 
 router = APIRouter(prefix="/connect", tags=["connect"])
 log = logging.getLogger(__name__)
@@ -34,12 +34,10 @@ class ConnectStartResponse(BaseModel):
 @router.post(
     "/start",
     response_model=ConnectStartResponse,
-    # Auth-gated: this mutates projects.hyperspell_user_id via the service-role
-    # client. Without the gate, anyone with a project UUID could trigger writes.
-    dependencies=[Depends(require_demo_token)],
 )
 def connect_start(
     body: ConnectStartBody,
+    user: User = Depends(get_current_user),
     sb: Client = Depends(get_supabase),
 ) -> ConnectStartResponse:
     """Mint a Hyperspell OAuth URL for `(projectId, source)`.
@@ -47,9 +45,7 @@ def connect_start(
     Lazily provisions `projects.hyperspell_user_id` (`pri-<projectId>` style)
     on first call per project.
     """
-    project = supabase_writer.get_project(sb, body.projectId)
-    if not project:
-        raise HTTPException(404, f"project {body.projectId} not found")
+    project = access.require_project(sb, user, body.projectId)
 
     user_id = project.get("hyperspell_user_id")
     if not user_id:
@@ -58,9 +54,7 @@ def connect_start(
         log.info("provisioned hyperspell_user_id=%s for project=%s", user_id, body.projectId)
 
     if body.source == "github":
-        # GitHub is a beta connector; we don't surface a connect URL for it in the demo.
-        # Code refs come from a fixture or the Hyperspell GitHub search at categorize time.
-        raise HTTPException(400, "github is beta — see backend/fixtures/seed_code_refs.json")
+        raise HTTPException(400, "GitHub connects through /github/connect/start")
 
     if body.source not in hyperspell.HYPERSPELL_SUPPORTED_DB_SOURCES:
         # Hyperspell exposes only 4 providers (slack/drive/notion/github).
@@ -92,16 +86,18 @@ _STATUS_TTL_S = 30.0
 
 
 @router.get("/status")
-def connect_status(projectId: str, sb: Client = Depends(get_supabase)) -> dict[str, str]:
+def connect_status(
+    projectId: str,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
+) -> dict[str, str]:
     """Per-source connection status for a project. 30s in-memory cache."""
+    project = access.require_project(sb, user, projectId)
+
     now = time.time()
     cached = _status_cache.get(projectId)
     if cached and now - cached[0] < _STATUS_TTL_S:
         return cached[1]
-
-    project = supabase_writer.get_project(sb, projectId)
-    if not project:
-        raise HTTPException(404, f"project {projectId} not found")
 
     user_id = project.get("hyperspell_user_id")
 
@@ -131,13 +127,13 @@ def connect_status(projectId: str, sb: Client = Depends(get_supabase)) -> dict[s
     summary="All integrations Hyperspell exposes (so the connector list isn't hardcoded)",
 )
 async def list_integrations(
-    projectId: str, sb: Client = Depends(get_supabase)
+    projectId: str,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
 ) -> dict:
     """Wraps `client.integrations.list()`. Returns Hyperspell's full catalog
     so the frontend can surface new connectors as Hyperspell adds them."""
-    project = supabase_writer.get_project(sb, projectId)
-    if not project:
-        raise HTTPException(404, f"project {projectId} not found")
+    project = access.require_project(sb, user, projectId)
     user_id = project.get("hyperspell_user_id") or f"pri-{projectId}"
     try:
         return await hyperspell.list_integrations(user_id)
@@ -154,21 +150,20 @@ class RevokeBody(BaseModel):
 
 @router.post(
     "/revoke",
-    dependencies=[Depends(require_demo_token)],
     summary="Revoke a Hyperspell connection by source name",
 )
 async def revoke_connection(
-    body: RevokeBody, sb: Client = Depends(get_supabase)
+    body: RevokeBody,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
 ) -> dict:
     """Resolves source → Hyperspell connection_id → calls `connections.revoke`.
 
     Also bumps the in-memory status cache so `/connect/status` reflects the change immediately.
     """
     if body.source == "github":
-        raise HTTPException(400, "github is beta — nothing to revoke")
-    project = supabase_writer.get_project(sb, body.projectId)
-    if not project:
-        raise HTTPException(404, f"project {body.projectId} not found")
+        raise HTTPException(400, "GitHub disconnects through DELETE /github/account")
+    project = access.require_project(sb, user, body.projectId)
     user_id = project.get("hyperspell_user_id")
     if not user_id:
         raise HTTPException(400, "project has no hyperspell_user_id; nothing to revoke")

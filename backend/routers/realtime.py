@@ -1,8 +1,8 @@
 """POST /rt/token — mint an ephemeral OpenAI Realtime client secret.
 
-Public endpoint. The voice agent (Yudong's <VoiceAgent />) calls this from the
-browser to get a short-lived bearer it can use as the WebRTC token to OpenAI's
-realtime API. Our OpenAI key never leaves the backend.
+Signed-in users only, since each token spends our OpenAI credit. The voice
+agent (Yudong's <VoiceAgent />) calls this from the browser to get a short-lived
+bearer it can use as the WebRTC token to OpenAI's realtime API. Our OpenAI key never leaves the backend.
 
 Frozen response shape: ``{ value: string, expires_at: number }``.
 """
@@ -11,9 +11,10 @@ from __future__ import annotations
 import logging
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from dependencies import get_current_user
 from settings import get_settings
 
 router = APIRouter(prefix="/rt", tags=["realtime"])
@@ -28,7 +29,7 @@ class RtTokenResponse(BaseModel):
     expires_at: int
 
 
-@router.post("/token", response_model=RtTokenResponse)
+@router.post("/token", response_model=RtTokenResponse, dependencies=[Depends(get_current_user)])
 async def mint_token() -> RtTokenResponse:
     settings = get_settings()
     if not settings.openai_key:

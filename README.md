@@ -1,6 +1,6 @@
 # Cortexa
 
-**A "company brain" for an engineering team.** Cortexa listens to meetings, mirrors the team's Slack, Google Drive and Notion into Postgres, and turns the week into categorised engineering tasks with drafted Linear tickets, GitHub PRs and Devin handoffs. A human approves each draft before it goes anywhere.
+**A "company brain" for an engineering team.** Cortexa listens to meetings, mirrors the team's Slack, Google Drive and Notion into Postgres, and turns the week into categorised engineering tasks with drafted Linear tickets, GitHub PRs and Devin handoffs. A human approves each draft before it goes anywhere. Approve a GitHub one and Claude writes the fix and opens a draft pull request.
 
 Built in one day by a team of three at the Nozomio Hackathon (May 2026, "Company Brain" track), then hardened afterwards (see [Post-hackathon changes](#post-hackathon-changes)).
 
@@ -11,6 +11,7 @@ Built in one day by a team of three at the Nozomio Hackathon (May 2026, "Company
 1. **Ingests organisational context.** Hyperspell's hosted OAuth connects Slack, Drive and Notion. A background job mirrors each source into `project_context`, embeds every document with `text-embedding-3-small`, and streams progress to the UI over Supabase Realtime.
 2. **Listens to meetings.** A browser voice agent on the **OpenAI Realtime API** (WebRTC) transcribes the call, turns each turn into typed notes (decision, blocker, action item, …), and **calls a retrieval tool mid-meeting**. The relevant doc or thread appears on a live board on screen while the topic is still being discussed.
 3. **Turns the week into work.** On demand, a three-stage **GPT-5** pipeline (gpt-4.1 fallback) runs: synthesise the week's notes and documents into a knowledge document, categorise it into `bug_fix` / `new_feature` / `maintenance` items, and draft a Linear ticket, GitHub PR and Devin handoff per item. Drafts are stored with `status='draft'` and only leave the system through an explicit execute call.
+4. **Writes the fix.** Each user signs in and connects their own GitHub. Executing a GitHub action has **Claude** read the linked repository and write the change, and the backend opens a **draft PR** ([how it works and how to set it up](docs/github-code-fixes.md)).
 
 ## Architecture
 
@@ -26,9 +27,11 @@ flowchart LR
     PLAN["POST /plan/generate"]
     EXE["POST /actions/{id}/execute"]
   end
-  DB[("Supabase Postgres + pgvector<br/>9 tables · RLS · Realtime")]
+  DB[("Supabase Postgres + pgvector<br/>RLS · Realtime · Auth")]
   HS["Hyperspell<br/>Slack · Drive · Notion"]
   OAI["OpenAI<br/>gpt-5 · embeddings"]
+  CL["Claude<br/>writes code fixes"]
+  GH["GitHub App<br/>draft PRs"]
 
   VA -- "tool call" --> CQ
   VA -- "typed notes" --> DB
@@ -38,6 +41,8 @@ flowchart LR
   ING --> HS
   ING & PLAN --> OAI
   ING & PLAN & EXE --> DB
+  EXE --> CL
+  EXE --> GH
   DB -- "Realtime: progress, notes, status" --> UI
 ```
 
@@ -52,14 +57,16 @@ flowchart LR
 | **Hybrid ranking.** Cosine similarity blended with lexical overlap (catches ticket keys and service names that embeddings blur), recency and note type. The public `score` stays raw similarity, so the ranking can change without breaking the voice client's contract. | `_hybrid_rerank` in [`routers/context.py`](backend/routers/context.py) |
 | **Structured output: forced function call, then validated.** Each LLM stage pins `tool_choice` to one function, then checks meaning in code (category whitelist mirrors the Postgres enum, confidence clamped). A schema constrains shape, not meaning. | [`services/llm.py`](backend/services/llm.py), [`services/categorizer.py`](backend/services/categorizer.py) |
 | **Human in the loop by schema.** `draft → executing → executed/failed` is a Postgres enum. Execution is claimed with one conditional `UPDATE`, so concurrent clicks dispatch a draft once. | [`routers/actions.py`](backend/routers/actions.py) |
+| **The model proposes, the backend acts.** Claude edits an in-memory copy of the repo through five file tools. It never holds a GitHub token, can't run code, and can't change CI config or open common secret files. The backend turns its edits into a commit. | [`services/code_agent.py`](backend/services/code_agent.py), [`services/workspace.py`](backend/services/workspace.py) |
+| **Access is checked twice, differently.** The browser reads Postgres directly, so RLS keys every table on project membership. The backend bypasses RLS, so every route checks membership itself, and a test walks the whole API to prove none is open. | [`project_members_and_rls.sql`](supabase/migrations/20261218090000_project_members_and_rls.sql), [`services/access.py`](backend/services/access.py), [`tests/test_access.py`](backend/tests/test_access.py) |
 
 ## Stack
 
 | Layer | Tech |
 |---|---|
 | Backend | Python 3.11+, FastAPI, Pydantic, supabase-py, OpenAI SDK, Hyperspell SDK |
-| Database | Supabase Postgres, pgvector 0.8+ (HNSW, cosine, iterative scans), Row Level Security, Realtime |
-| LLMs | `gpt-5` (reasoning effort low) with `gpt-4.1` fallback; `text-embedding-3-small` (1536-d); `gpt-realtime` over WebRTC with `gpt-4o-mini-transcribe` for voice; `gpt-4.1` for per-turn note extraction |
+| Database | Supabase Postgres, pgvector 0.8+ (HNSW, cosine, iterative scans), Row Level Security, Realtime, Auth |
+| LLMs | `gpt-5` (reasoning effort low) with `gpt-4.1` fallback; `text-embedding-3-small` (1536-d); `gpt-realtime` over WebRTC with `gpt-4o-mini-transcribe` for voice; `gpt-4.1` for per-turn note extraction; `claude-opus-5-5` for code fixes |
 | Frontend | Next.js 15 (App Router), React 19, Tailwind, React Flow |
 | Connectors | Hyperspell (hosted OAuth + list/get/search over Slack, Drive, Notion) |
 
@@ -70,7 +77,7 @@ backend/            FastAPI service: routers/ (HTTP), services/ (pipeline stages
 frontend/           Next.js app, voice client (components/VoiceAgent.tsx, lib/realtime.ts)
 supabase/           migration_to_v2.sql (base schema) + migrations/ (applied in order)
 data/               demo seed data + seed.py
-docs/               Hyperspell notes; docs/hackathon/ holds the original PRD and day-of plans
+docs/               GitHub code fixes (design + setup), Hyperspell notes; docs/hackathon/ holds the original PRD and day-of plans
 ```
 
 ## Running it locally
@@ -83,7 +90,7 @@ docs/               Hyperspell notes; docs/hackathon/ holds the original PRD and
 cd backend
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-cp .env.example .env        # Supabase service-role key, DEMO_TOKEN, OPENAI_KEY, HYPERSPELL_KEY
+cp .env.example .env        # Supabase service-role key, OPENAI_KEY, HYPERSPELL_KEY
 uvicorn main:app --reload --port 8000     # OpenAPI docs at http://localhost:8000/docs
 ```
 
@@ -92,25 +99,29 @@ uvicorn main:app --reload --port 8000     # OpenAPI docs at http://localhost:800
 ```bash
 cd frontend
 pnpm install
-cp .env.local.example .env.local   # Supabase publishable key, FastAPI URL, DEMO_TOKEN, OPENAI_API_KEY
+cp .env.local.example .env.local   # Supabase publishable key, FastAPI URL, OPENAI_API_KEY
 pnpm dev                           # http://localhost:3000
 ```
+
+**4. Logins and GitHub.** Sign-in needs two settings in Supabase, and code fixes need a GitHub App and Claude credentials: [setup steps](docs/github-code-fixes.md#setup). Without the GitHub App everything else still works, and the Actions tab says code fixes are off.
 
 **Tests and lint:**
 
 ```bash
 cd backend && pytest && ruff check .
-cd frontend && pnpm exec tsc --noEmit
+cd frontend && pnpm exec tsc --noEmit && pnpm test
 ```
 
-The backend tests run the real routers and pipeline against an in-memory fake of the Supabase client, so they need no database or API keys.
+The backend tests run the real routers and pipeline against an in-memory fake of the Supabase client, so they need no database or API keys. The GitHub and Claude clients run for real against fake HTTP servers. The access policies are tested separately on a real Postgres with pgvector: `DATABASE_URL=… pytest supabase/tests`.
 
 ## Scope and known limitations
 
 This started as a one-day hackathon build, and some edges are deliberately simple:
 
-- **Executors are stubs.** The Linear / GitHub / Devin executors log the drafted payload and return a placeholder URL. The approval contract and state machine are real; the outbound API calls are not wired up.
-- **Demo-grade auth.** Mutating endpoints are gated by a shared bearer token that the browser also holds, and the anon role can read every table. Production would need Supabase Auth JWTs verified per request and RLS policies keyed on project membership.
+- **Linear and Devin executors are stubs.** They log the drafted payload and return a placeholder URL. GitHub is real.
+- **Code fixes are untested until CI runs.** Claude has no sandbox to run the repository's tests in ([all limits](docs/github-code-fixes.md#limits)).
+- **No spending limits beyond a cap on running fixes.** Anyone who can sign up can use the server's API keys, so turn off open sign-ups on a public deployment ([how](docs/github-code-fixes.md#limits)).
+- **No teammate invites.** Projects support several members, but adding one is a SQL insert for now ([how](supabase/README.md#adding-a-teammate)). Every member has the same rights.
 - **No scheduler.** "Weekly" means the plan is scoped to the ISO week; generation runs when someone clicks Generate.
 - **Jobs run in-process** (FastAPI `BackgroundTasks`). Orphaned runs are reaped, but a restart still loses the in-flight run. The next step is a worker that claims rows with `FOR UPDATE SKIP LOCKED`.
 - **Code references** for drafted PRs come from a small fixture unless Hyperspell's GitHub connector is enabled (`HYPERSPELL_GITHUB_AVAILABLE`).
@@ -118,7 +129,7 @@ This started as a one-day hackathon build, and some edges are deliberately simpl
 
 ## Post-hackathon changes
 
-After the event (Nov 2026) the backend was hardened:
+After the event (Nov–Dec 2026) it was hardened and extended:
 
 - `search_context` rewritten so the declared **HNSW indexes are actually used**. The original UNION-then-sort shape forced an exact scan.
 - **Atomic action execution**: a conditional-UPDATE claim replaces a check-then-act guard that let two simultaneous clicks both execute. Claims abandoned by a crash are released.
@@ -126,7 +137,8 @@ After the event (Nov 2026) the backend was hardened:
 - A failed LLM stage now ends the run as `error` instead of `ready` with an empty plan, and a failed re-run no longer wipes the previous plan.
 - `/context/query` runs local and Hyperspell search **concurrently**. Synchronous DB calls no longer block the event loop. OpenAI calls have explicit timeouts, and bulk embeddings are batched.
 - Documents are dated by their own modified time rather than ingest time, so "this week" means this week.
-- Removed leftover Anthropic config and unused dependencies (the shipped pipeline is OpenAI). Added a test suite, ruff and CI.
+- **Real logins and real GitHub PRs** (Dec 2026): Supabase Auth with per-project membership replaced the shared demo token and public reads, and the GitHub executor went from a stub to Claude-written draft PRs.
+- Removed leftover Anthropic config and unused dependencies (the planning pipeline is OpenAI). Added a test suite, ruff and CI.
 
 ## Team
 

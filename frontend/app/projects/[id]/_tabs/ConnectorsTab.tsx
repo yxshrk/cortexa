@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CONNECTORS, ConnectorId, FASTAPI_URL, authHeaders, supabase } from "@/lib/supabase";
+import { apiFetch, FASTAPI_URL } from "@/lib/api";
+import { CONNECTORS, ConnectorId, supabase } from "@/lib/supabase";
 
 type ProjectContext = {
   id: string;
@@ -138,7 +139,7 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
 
   // Connection status from Yash's /connect/status (with heuristic fallback)
   useEffect(() => {
-    fetch(`${FASTAPI_URL}/connect/status?projectId=${projectId}`)
+    apiFetch(`/connect/status?projectId=${projectId}`)
       .then((r) => (r.ok ? r.json() : Promise.reject(r.statusText)))
       .then(setStatuses)
       .catch(() => {
@@ -244,9 +245,8 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
     ingestInFlight.current = true;
     setIngestResult({ kind: "running" });
     try {
-      const r = await fetch(`${FASTAPI_URL}/ingest/hyperspell`, {
+      const r = await apiFetch("/ingest/hyperspell", {
         method: "POST",
-        headers: authHeaders(),
         body: JSON.stringify({ projectId }),
       });
       if (r.status === 409) {
@@ -289,9 +289,8 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
     setDocs((prev) => prev.filter((d) => d.id !== doc.id));
     if (selectedDocId === doc.id) setSelectedDocId(null);
     try {
-      const r = await fetch(`${FASTAPI_URL}/ingest/document/${doc.id}`, {
+      const r = await apiFetch(`/ingest/document/${doc.id}`, {
         method: "DELETE",
-        headers: authHeaders(),
       });
       if (!r.ok) {
         const text = await r.text().catch(() => "");
@@ -316,9 +315,8 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
     if (!window.confirm(`Disconnect ${source}? You'll need to OAuth again to re-pull.`)) return;
     setRevoking(source);
     try {
-      const r = await fetch(`${FASTAPI_URL}/connect/revoke`, {
+      const r = await apiFetch("/connect/revoke", {
         method: "POST",
-        headers: authHeaders(),
         body: JSON.stringify({ projectId, source }),
       });
       if (!r.ok) {
@@ -327,7 +325,7 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
         return;
       }
       // Re-fetch status (cache-busted on the backend by /connect/revoke).
-      const s = await fetch(`${FASTAPI_URL}/connect/status?projectId=${projectId}`);
+      const s = await apiFetch(`/connect/status?projectId=${projectId}`);
       if (s.ok) setStatuses(await s.json());
     } catch (e) {
       alert(`Disconnect failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -381,9 +379,8 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
     const redirectUrl = `${window.location.origin}/connect/return?projectId=${encodeURIComponent(projectId)}&source=${encodeURIComponent(source)}`;
 
     try {
-      const r = await fetch(`${FASTAPI_URL}/connect/start`, {
+      const r = await apiFetch("/connect/start", {
         method: "POST",
-        headers: authHeaders(),
         body: JSON.stringify({ projectId, source, redirectUrl }),
       });
       if (!r.ok) {
@@ -483,7 +480,7 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
         {(() => {
           const c = CONNECTORS.find((x) => x.id === selectedSource);
           // `unsupported` (e.g. gmail) — Hyperspell doesn't expose it.
-          // `beta` (e.g. github) — used for code_refs in /plan/generate, not the connect flow.
+          // `beta` (github) connects on the Actions tab, not through Hyperspell.
           const disabled = c && ("unsupported" in c || "beta" in c);
           const tooltip =
             c && "tooltip" in c && typeof c.tooltip === "string" ? c.tooltip : undefined;
@@ -497,7 +494,7 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
                 title={tooltip}
                 className="mt-3 w-full rounded-lg border border-dashed border-ink-200 px-3 py-2 text-sm text-ink-400 cursor-not-allowed opacity-60"
               >
-                {c?.label} — {("unsupported" in (c ?? {})) ? "not supported by Hyperspell" : "beta (used in plan generation)"}
+                {c?.label} — {("unsupported" in (c ?? {})) ? "not supported by Hyperspell" : "connect it on the Actions tab"}
               </button>
             );
           }
@@ -713,7 +710,7 @@ function IngestBanner({ result, onDismiss }: { result: IngestResult; onDismiss: 
   }
   if (result.kind === "error") {
     const headline = (() => {
-      if (result.status === 401) return "Backend rejected demo token";
+      if (result.status === 401) return "You're signed out";
       if (result.status === 404) return "Project not found";
       if (result.status && result.status >= 500) return "Backend error";
       if (result.status) return `Ingest failed (${result.status})`;
@@ -721,7 +718,7 @@ function IngestBanner({ result, onDismiss }: { result: IngestResult; onDismiss: 
     })();
     const hint = (() => {
       if (result.status === 401)
-        return `Set NEXT_PUBLIC_DEMO_TOKEN to match the backend's DEMO_TOKEN, then reload.`;
+        return "Reload the page and sign in again.";
       if (result.status === 404) return null;
       if (result.status && result.status >= 500) return null;
       if (!result.status) return `Is the backend up at ${getFastApiOrigin()}?`;

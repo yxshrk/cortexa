@@ -17,12 +17,12 @@ import asyncio
 import logging
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from supabase import Client
 
-from dependencies import get_supabase, require_demo_token
-from services import embeddings, hyperspell, supabase_writer
+from dependencies import User, get_current_user, get_supabase
+from services import access, embeddings, hyperspell
 
 router = APIRouter(prefix="/search", tags=["search"])
 log = logging.getLogger(__name__)
@@ -70,12 +70,13 @@ class SearchResponse(BaseModel):
 @router.post(
     "",
     response_model=SearchResponse,
-    dependencies=[Depends(require_demo_token)],
 )
-async def search(body: SearchBody, sb: Client = Depends(get_supabase)) -> SearchResponse:
-    project = supabase_writer.get_project(sb, body.projectId)
-    if not project:
-        raise HTTPException(404, f"project {body.projectId} not found")
+async def search(
+    body: SearchBody,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
+) -> SearchResponse:
+    project = await asyncio.to_thread(access.require_project, sb, user, body.projectId)
 
     user_id = project.get("hyperspell_user_id") or f"pri-{body.projectId}"
 

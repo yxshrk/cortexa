@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { FASTAPI_URL, authHeaders, supabase } from "@/lib/supabase";
+import { apiFetch } from "@/lib/api";
+import { GitHubPanel } from "@/components/GitHubPanel";
+import { supabase } from "@/lib/supabase";
 
 type ActionType = "linear_ticket" | "github_pr" | "devin_handoff";
 type ActionStatus = "draft" | "executing" | "executed" | "failed";
@@ -15,6 +17,9 @@ type GeneratedAction = {
   payload: Record<string, unknown> | null;
   status: ActionStatus;
   external_url: string | null;
+  error: string | null;
+  progress: string | null;
+  claimed_at: string | null;
   created_at: string;
 };
 
@@ -29,6 +34,9 @@ const ACTION_META: Record<ActionType, { label: string; emoji: string; tone: stri
   github_pr: { label: "GitHub PR", emoji: "🐙", tone: "border-slate-200" },
   devin_handoff: { label: "Devin handoff", emoji: "🤖", tone: "border-cyan-200" },
 };
+
+// Matches STALE_CLAIM_AFTER in backend/routers/actions.py.
+const STALE_CLAIM_MS = 20 * 60 * 1000;
 
 const CATEGORY_EMOJI: Record<PlanItemRef["category"], string> = {
   bug_fix: "🐛",
@@ -131,9 +139,8 @@ export default function ActionsTab({ projectId }: { projectId: string }) {
       return next;
     });
     try {
-      const r = await fetch(`${FASTAPI_URL}/actions/${action.id}/execute`, {
+      const r = await apiFetch(`/actions/${action.id}/execute`, {
         method: "POST",
-        headers: authHeaders(),
       });
       if (!r.ok) {
         const text = await r.text().catch(() => "");
@@ -184,12 +191,14 @@ export default function ActionsTab({ projectId }: { projectId: string }) {
             </span>
           </h2>
           <p className="text-[12px] text-ink-500 mt-1 leading-relaxed">
-            Each card is a <code>generated_actions</code> row. Execute fans out to Linear (issues),
-            GitHub (PRs / comments), or Devin (autonomous code tasks).
+            Nothing runs until you press a button. For GitHub, Claude writes the change and opens a
+            draft pull request. Linear and Devin are placeholders for now.
           </p>
         </div>
         <FilterPicker value={filter} onChange={setFilter} actions={actions} />
       </div>
+
+      <GitHubPanel projectId={projectId} />
 
       <div className="grid grid-cols-3 gap-3">
         <TargetTile
@@ -203,7 +212,7 @@ export default function ActionsTab({ projectId }: { projectId: string }) {
         <TargetTile
           icon="🐙"
           label="GitHub"
-          detail="Open PR · file comment"
+          detail="Claude writes a draft PR"
           count={targetCounts.github_pr}
           active={filter === "github_pr"}
           onClick={() => setFilter(filter === "github_pr" ? "all" : "github_pr")}
@@ -378,8 +387,14 @@ function ActionCard({
   ).trim();
 
   const isExecuted = action.status === "executed" && !!action.external_url;
-  const isExecuting = action.status === "executing" || busy;
-  const isFailed = action.status === "failed" || !!error;
+  // The server lets go of a claim this old: the job died with a restart.
+  const abandoned =
+    action.status === "executing" &&
+    !!action.claimed_at &&
+    Date.now() - Date.parse(action.claimed_at) > STALE_CLAIM_MS;
+  const isExecuting = (action.status === "executing" && !abandoned) || busy;
+  const isFailed = action.status === "failed" || abandoned || !!error;
+  const problem = error ?? (isExecuting ? null : action.error);
 
   return (
     <article className={`rounded-lg border ${meta.tone} bg-ink-50/40 p-3 space-y-2 flex flex-col`}>
@@ -396,7 +411,12 @@ function ActionCard({
 
       <div className="flex-1" />
 
-      {error && <div className="text-[11px] text-rose-700 break-words">{error}</div>}
+      {isExecuting && action.progress && (
+        <div role="status" className="text-[11px] text-ink-600 break-words">
+          {action.progress}…
+        </div>
+      )}
+      {problem && <div className="text-[11px] text-rose-700 break-words">{problem}</div>}
       {isExecuted ? (
         <a
           href={action.external_url ?? "#"}
@@ -418,7 +438,7 @@ function ActionCard({
             " disabled:opacity-50"
           }
         >
-          {isExecuting ? "Executing…" : isFailed ? "Retry" : "Execute"}
+          {isExecuting ? "Working…" : isFailed ? "Retry" : action.action_type === "github_pr" ? "Write the fix" : "Execute"}
         </button>
       )}
     </article>

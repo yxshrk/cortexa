@@ -1,3 +1,4 @@
+import { createClient } from "@supabase/supabase-js";
 import OpenAI from "openai";
 import { VoiceNoteJsonSchema } from "@/lib/voiceNoteSchema";
 
@@ -8,7 +9,22 @@ type Briefing = {
   active_files?: { path?: string; title?: string }[];
 };
 
+// Every call spends our OpenAI credit, so only signed-in users get through.
+async function isSignedIn(req: Request): Promise<boolean> {
+  const token = req.headers.get("authorization")?.replace(/^Bearer /i, "");
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key =
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!token || !url || !key) return false;
+  const auth = createClient(url, key, { auth: { persistSession: false } }).auth;
+  const { data, error } = await auth.getUser(token);
+  return !error && !!data.user;
+}
+
 export async function POST(req: Request) {
+  if (!(await isSignedIn(req))) {
+    return Response.json({ error: "sign in required" }, { status: 401 });
+  }
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) {
     return Response.json(

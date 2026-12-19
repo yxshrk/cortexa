@@ -1,4 +1,7 @@
-"""Action executors. Stubbed for the demo; swap in real API calls when ready.
+"""Linear and Devin executors. Still stubs; swap in real API calls when ready.
+
+GitHub is real and lives in services/code_fix.py: it takes minutes, so it runs
+as a background job instead of going through DISPATCH.
 
 Each executor takes the row's ``payload`` jsonb and returns an external URL.
 The router writes ``status='executed'`` + ``external_url`` on success, or
@@ -41,24 +44,6 @@ async def execute_linear_ticket(payload: dict[str, Any]) -> str:
     return f"https://linear.app/demo/issue/{issue_key}/{_slugify(title)}"
 
 
-async def execute_github_pr(payload: dict[str, Any]) -> str:
-    """Stub: pretend to open a draft PR, return a fake URL.
-
-    Real impl would create-or-checkout the branch, push, then call
-    ``POST /repos/{owner}/{repo}/pulls`` with ``draft=true``.
-    """
-    title = payload.get("title", "Untitled")
-    branch = payload.get("branch") or f"feat/{_slugify(title)}"
-    log.info(
-        "STUB github.create_pr_draft title=%r branch=%s files=%s",
-        title,
-        branch,
-        payload.get("files_to_touch"),
-    )
-    pr_number = int(time.time()) % 9000 + 100
-    return f"https://github.com/demo-org/demo-repo/pull/{pr_number}"
-
-
 async def execute_devin_handoff(payload: dict[str, Any]) -> str:
     """Stub: pretend to start a Devin session, return a fake URL."""
     task = payload.get("task", "")
@@ -74,6 +59,5 @@ async def execute_devin_handoff(payload: dict[str, Any]) -> str:
 # Dispatch table — referenced by routers/actions.py
 DISPATCH = {
     "linear_ticket": execute_linear_ticket,
-    "github_pr": execute_github_pr,
     "devin_handoff": execute_devin_handoff,
 }

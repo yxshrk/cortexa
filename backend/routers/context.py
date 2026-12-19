@@ -1,12 +1,12 @@
-"""Public voice-agent endpoints.
+"""Voice-agent endpoints.
 
   GET  /context/briefing?projectId=X
   POST /context/query    { projectId, query, k? }
 
-Both are PUBLIC (no demo token) because the <VoiceAgent /> runs in the
-browser mid-meeting and can't safely hold a server secret. They are read-only
-apart from the meeting_note embedding backfill, a service-role repair step that
-doesn't change the response contract.
+The browser calls both mid-meeting with the signed-in user's access token, and
+only for a project that user belongs to. They are read-only apart from the
+meeting_note embedding backfill, a service-role repair step that doesn't change
+the response contract.
 
 Latency budget for /context/query (it runs while people are talking):
   * local pgvector search (search_context RPC) always answers;
@@ -39,17 +39,17 @@ import time
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from supabase import Client
 
-from dependencies import get_supabase
+from dependencies import User, get_current_user, get_supabase
 from services import (
+    access,
     briefing_builder,
     embeddings,
     hyperspell,
     meeting_note_embeddings,
-    supabase_writer,
 )
 
 router = APIRouter(prefix="/context", tags=["context"])
@@ -110,11 +110,11 @@ _query_cache: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {
 
 @router.post("/query", response_model=list[ContextItem])
 async def context_query(
-    body: QueryBody, sb: Client = Depends(get_supabase)
+    body: QueryBody,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
 ) -> list[ContextItem]:
-    project = await asyncio.to_thread(supabase_writer.get_project, sb, body.projectId)
-    if not project:
-        raise HTTPException(404, f"project {body.projectId} not found")
+    project = await asyncio.to_thread(access.require_project, sb, user, body.projectId)
 
     # k is part of the key: a cached k=6 answer must not be served to a k=24 ask.
     cache_key = (body.projectId, body.query.strip().lower(), body.k)
@@ -405,11 +405,11 @@ _briefing_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 @router.get("/briefing")
 async def context_briefing(
-    projectId: str, sb: Client = Depends(get_supabase)
+    projectId: str,
+    user: User = Depends(get_current_user),
+    sb: Client = Depends(get_supabase),
 ) -> dict[str, Any]:
-    project = await asyncio.to_thread(supabase_writer.get_project, sb, projectId)
-    if not project:
-        raise HTTPException(404, f"project {projectId} not found")
+    await asyncio.to_thread(access.require_project, sb, user, projectId)
 
     cache_key = (projectId, datetime.now(UTC).strftime("%Y-%m-%d"))
     now = time.time()

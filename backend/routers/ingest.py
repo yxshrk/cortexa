@@ -23,8 +23,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from supabase import Client
 
-from dependencies import get_supabase, require_demo_token
-from services import embeddings, hyperspell, progress, runs, supabase_writer
+from dependencies import User, get_current_user, get_supabase
+from services import access, embeddings, hyperspell, progress, runs, supabase_writer
 
 router = APIRouter(prefix="/ingest", tags=["ingest"])
 log = logging.getLogger(__name__)
@@ -61,10 +61,10 @@ class DeleteDocumentResponse(BaseModel):
 @router.delete(
     "/document/{document_id}",
     response_model=DeleteDocumentResponse,
-    dependencies=[Depends(require_demo_token)],
 )
 def delete_project_context_document(
     document_id: str,
+    user: User = Depends(get_current_user),
     sb: Client = Depends(get_supabase),
 ) -> DeleteDocumentResponse:
     """Delete a single project_context row.
@@ -73,9 +73,10 @@ def delete_project_context_document(
     existed before reporting success. Re-running ingest will re-pull it
     from Hyperspell, which is the intended escape hatch.
     """
-    existing = sb.table("project_context").select("id").eq("id", document_id).limit(1).execute()
+    existing = sb.table("project_context").select("project_id").eq("id", document_id).limit(1).execute()
     if not (existing.data or []):
         raise HTTPException(404, f"document {document_id} not found")
+    access.require_project(sb, user, existing.data[0]["project_id"])
     sb.table("project_context").delete().eq("id", document_id).execute()
     return DeleteDocumentResponse(deleted=True, id=document_id)
 
@@ -120,11 +121,11 @@ def _item_dedup_key(it: Any) -> tuple[str, str]:
 @router.post(
     "/hyperspell",
     response_model=IngestStartResponse,
-    dependencies=[Depends(require_demo_token)],
 )
 async def ingest_hyperspell(
     body: IngestBody,
     bg: BackgroundTasks,
+    user: User = Depends(get_current_user),
     sb: Client = Depends(get_supabase),
 ) -> IngestStartResponse:
     """Kick off a Hyperspell ingest. Returns ``runId`` immediately; the pipeline
@@ -137,9 +138,7 @@ async def ingest_hyperspell(
     Ingest runs are keyed by today's UTC date in ``week_start``, so in practice
     that's one active ingest per project per day.
     """
-    project = await asyncio.to_thread(supabase_writer.get_project, sb, body.projectId)
-    if not project:
-        raise HTTPException(404, f"project {body.projectId} not found")
+    project = await asyncio.to_thread(access.require_project, sb, user, body.projectId)
 
     user_id = project.get("hyperspell_user_id") or f"pri-{body.projectId}"
     if not project.get("hyperspell_user_id"):

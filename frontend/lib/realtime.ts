@@ -21,9 +21,7 @@ export type ConnectRealtimeOptions = {
   stream: MediaStream;
   token: string;
   briefingPrompt: string;
-  projectId: string;
-  fastApiUrl: string;
-  queryContext?: (query: string) => Promise<ProjectContextItem[]>;
+  queryContext: (query: string) => Promise<ProjectContextItem[]>;
   onTranscript: (event: RealtimeTranscriptEvent) => void;
   onContextItems: (query: string, items: ProjectContextItem[]) => void;
   onError: (error: Error) => void;
@@ -132,22 +130,12 @@ export async function connectRealtime(
         const query = args.query?.trim();
         if (!query) return;
 
-        const items = options.queryContext
-          ? await options.queryContext(query)
-          : await fetch(`${options.fastApiUrl}/context/query`, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ projectId: options.projectId, query, k: 6 }),
-            })
-              .then((res) => (res.ok ? res.json() : Promise.reject(res.statusText)))
-              .catch((error) => {
-                options.onError(
-                  error instanceof Error ? error : new Error(String(error)),
-                );
-                return [];
-              });
+        const items = await options.queryContext(query).catch((error) => {
+          options.onError(error instanceof Error ? error : new Error(String(error)));
+          return [];
+        });
 
-        options.onContextItems(query, items as ProjectContextItem[]);
+        options.onContextItems(query, items);
 
         dc.send(
           JSON.stringify({

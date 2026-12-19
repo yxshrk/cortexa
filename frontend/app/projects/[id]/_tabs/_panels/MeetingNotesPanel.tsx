@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { VoiceAgent } from "@/components/VoiceAgent";
-import { FASTAPI_URL, authHeaders, supabase } from "@/lib/supabase";
+import { apiFetch } from "@/lib/api";
+import { supabase } from "@/lib/supabase";
 
 type MeetingStatus = "live" | "ended";
 
@@ -116,9 +117,8 @@ export default function MeetingNotesPanel({ projectId }: { projectId: string }) 
     setBusy(true);
     setError(null);
     try {
-      const r = await fetch(`${FASTAPI_URL}/meetings/start`, {
+      const r = await apiFetch("/meetings/start", {
         method: "POST",
-        headers: authHeaders(),
         body: JSON.stringify({ projectId }),
       });
       if (!r.ok) {
@@ -143,9 +143,8 @@ export default function MeetingNotesPanel({ projectId }: { projectId: string }) 
     setBusy(true);
     setError(null);
     try {
-      const r = await fetch(`${FASTAPI_URL}/meetings/${meeting.id}/end`, {
+      const r = await apiFetch(`/meetings/${meeting.id}/end`, {
         method: "POST",
-        headers: authHeaders(),
       });
       if (!r.ok) {
         const text = await r.text().catch(() => "");
