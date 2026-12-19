@@ -3,7 +3,7 @@ import { AuthGate } from "@/components/AuthGate";
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-  title: "Cortexa — Project Brain",
+  title: "Cortexa",
   description: "Per-project engineering brain: a voice agent, Hyperspell connectors and a GPT-5 planning pipeline.",
 };
 

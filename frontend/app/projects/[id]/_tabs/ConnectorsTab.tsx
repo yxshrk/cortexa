@@ -14,7 +14,7 @@ type ProjectContext = {
   full_text: string | null;
   author: string | null;
   ref_url: string | null;
-  embedding: number[] | null;
+  chunk_count: number;
   source_created_at: string | null;
   source_updated_at: string | null;
   ts: string;
@@ -22,29 +22,19 @@ type ProjectContext = {
 
 type ConnStatus = "connected" | "not_connected" | "beta";
 
-type IngestSourceTextMetric = {
-  rows?: number;
-  avg_full_chars?: number;
-  avg_embedding_chars?: number;
-  avg_chunks_total?: number;
-  avg_chunks_selected?: number;
-  truncated_rows?: number;
-  short_rows?: number;
-};
-
-type IngestMetrics = {
-  documents_total?: number;
-  chunks_total?: number;
-  chunks_selected_total?: number;
-  chunks_selected_ratio?: number;
-  by_source_text?: Record<string, IngestSourceTextMetric>;
+/** What the last event of a sync says (backend/routers/ingest.py). */
+type IngestSummary = {
+  counts: Partial<Record<"inserted" | "updated" | "unchanged" | "removed" | "errors", number>>;
+  by_source: Record<string, number>;
+  errors: Record<string, string>;
+  notes: string[];
 };
 
 type IngestResult =
   | { kind: "idle" }
   | { kind: "running" }
-  | { kind: "ok"; upserted: number; inserted: number; updated: number; sources: Record<string, number>; sourceErrors: Record<string, string>; writeErrors: number; metrics?: IngestMetrics; at: number }
-  | { kind: "error"; status?: number; message: string; at: number };
+  | ({ kind: "ok"; sources: Record<string, number>; at: number } & Omit<IngestSummary, "by_source">)
+  | { kind: "error"; status?: number; headline?: string; message: string; at: number };
 
 type IngestProgressEvent = {
   ts?: string;
@@ -65,13 +55,6 @@ type IngestRun = {
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
-};
-
-const INGEST_PHASE_LABEL: Record<string, string> = {
-  load: "📥 Pulling from Hyperspell",
-  embed: "🧬 Chunking + embedding",
-  upsert: "💾 Writing to project_context",
-  finalize: "✅ Finalizing",
 };
 
 export default function ConnectorsTab({ projectId }: { projectId: string }) {
@@ -160,49 +143,15 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
     [docs, selectedSource],
   );
   const selectedDoc = docsForSource.find((d) => d.id === selectedDocId) ?? docsForSource[0];
-  const chunkPreview = useMemo(
-    () => buildChunkPreview(selectedDoc?.full_text ?? null),
-    [selectedDoc?.id, selectedDoc?.full_text],
-  );
-
-  // Active ingest run (if any) + last completed for fallback metrics.
+  // The sync that is running (if any), and the last one that ended.
   const activeIngestRun = useMemo(
     () => ingestRuns.find((r) => r.status === "running" || r.status === "queued") ?? null,
     [ingestRuns],
   );
-  const lastReadyIngestRun = useMemo(
-    () => ingestRuns.find((r) => r.status === "ready") ?? null,
+  const lastFinishedRun = useMemo(
+    () => ingestRuns.find((r) => r.status === "ready" || r.status === "error") ?? null,
     [ingestRuns],
   );
-  // Settled embed coverage = embedded docs / total docs in the current source.
-  // We compute from the rows themselves (rather than from generation_runs
-  // telemetry) so the bar stays accurate when ingest emits no
-  // chunks_selected_ratio — e.g. the "Nothing to embed" branch when Hyperspell
-  // returns 0 docs, or when rows were seeded straight into project_context.
-  const liveChunkRatio = useMemo<number | null>(() => {
-    if (docsForSource.length === 0) return null;
-    // Truthy match (mirrors the per-row "✓ embedded" badge below) so the count
-    // stays correct regardless of whether pgvector serializes as array or string.
-    const embedded = docsForSource.filter((d) => Boolean(d.embedding)).length;
-    return embedded / docsForSource.length;
-  }, [docsForSource]);
-
-  // While a run is active, push the latest phase percent into the bar so it
-  // animates 0→100 instead of waiting for embed coverage at the end.
-  const livePhasePercent = useMemo<number | null>(() => {
-    if (!activeIngestRun) return null;
-    const events = activeIngestRun.progress ?? [];
-    for (let i = events.length - 1; i >= 0; i--) {
-      const p = events[i]?.percent;
-      if (typeof p === "number") return Math.max(0, Math.min(100, p));
-    }
-    return null;
-  }, [activeIngestRun]);
-  const liveLatestEvent = useMemo<IngestProgressEvent | null>(() => {
-    const events = activeIngestRun?.progress ?? null;
-    return events && events.length > 0 ? events[events.length - 1] : null;
-  }, [activeIngestRun]);
-
   // Mirror run lifecycle into the banner state so the user sees the same
   // success/error shape regardless of whether they triggered the run from
   // this tab or from /connect/return.
@@ -211,28 +160,25 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
       setIngestResult((prev) => (prev.kind === "running" ? prev : { kind: "running" }));
       return;
     }
-    if (!lastReadyIngestRun) return;
+    if (!lastFinishedRun) return;
+    const at = +new Date(lastFinishedRun.finished_at ?? lastFinishedRun.created_at);
     setIngestResult((prev) => {
-      if (prev.kind === "ok" && prev.at >= +new Date(lastReadyIngestRun.finished_at ?? 0)) return prev;
-      const events = lastReadyIngestRun.progress ?? [];
-      const final = [...events].reverse().find((e) => e.phase === "finalize" && e.kind === "end");
-      const extra = (final?.extra ?? {}) as Record<string, unknown>;
-      const counts = (extra["counts"] ?? {}) as { inserted?: number; updated?: number; errors?: number };
-      const bySource = (extra["by_source"] ?? {}) as Record<string, number>;
-      const metrics = (extra["metrics"] ?? undefined) as IngestMetrics | undefined;
+      if ((prev.kind === "ok" || prev.kind === "error") && prev.at >= at) return prev;
+      if (lastFinishedRun.status === "error") {
+        return { kind: "error", headline: "Sync failed", message: lastFinishedRun.error ?? "Unknown error", at };
+      }
+      const final = (lastFinishedRun.progress ?? []).findLast((e) => e.phase === "finalize" && e.kind === "end");
+      const extra = (final?.extra ?? {}) as Partial<IngestSummary>;
       return {
         kind: "ok",
-        upserted: (counts.inserted ?? 0) + (counts.updated ?? 0),
-        inserted: counts.inserted ?? 0,
-        updated: counts.updated ?? 0,
-        sources: bySource,
-        sourceErrors: {},
-        writeErrors: counts.errors ?? 0,
-        metrics,
-        at: +new Date(lastReadyIngestRun.finished_at ?? Date.now()),
+        counts: extra.counts ?? {},
+        sources: extra.by_source ?? {},
+        errors: extra.errors ?? {},
+        notes: extra.notes ?? [],
+        at,
       };
     });
-  }, [activeIngestRun, lastReadyIngestRun]);
+  }, [activeIngestRun, lastFinishedRun]);
 
   // Track in-flight ingest so the popup-watcher and the "just_connected"
   // bootstrap path never double-fire.
@@ -433,7 +379,7 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
 
   return (
     <div className="space-y-3">
-      <IngestBanner result={ingestResult} onDismiss={() => setIngestResult({ kind: "idle" })} />
+      <IngestBanner result={ingestResult} latest={activeIngestRun?.progress?.at(-1)} onDismiss={() => setIngestResult({ kind: "idle" })} />
     <div className="grid grid-cols-12 gap-4 min-h-[calc(100vh-320px)]">
       {/* Column 1 — Connectors */}
       <aside className="col-span-3 rounded-xl border border-ink-200 bg-white p-3">
@@ -569,7 +515,11 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
                   >
                     <div className="flex items-center gap-2 mb-1">
                       <SourceBadge source={d.source} />
-                      {d.embedding && <span title="embedded" className="text-[11px] text-emerald-600 font-medium">✓ embedded</span>}
+                      {d.chunk_count > 0 && (
+                        <span title="Search can find this document" className="text-[11px] text-emerald-600 font-medium">
+                          ✓ searchable
+                        </span>
+                      )}
                     </div>
                     <div className="text-[13px] font-medium text-ink-900 truncate">{d.title ?? d.snippet?.slice(0, 60) ?? "(untitled)"}</div>
                     <div className="text-[11px] text-ink-400 truncate mt-0.5">
@@ -599,33 +549,13 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
       {/* Column 3 — Chunks / Detail */}
       <aside className="col-span-4 rounded-xl border border-ink-200 bg-white p-3">
         <h2 className="text-[11px] font-semibold uppercase tracking-[0.1em] text-ink-400 mb-3 px-1">
-          Chunks · Detail
+          Detail
         </h2>
         {!selectedDoc && (
           <div className="text-[13px] text-ink-400 px-1 py-2">Select a document.</div>
         )}
         {selectedDoc && (
           <div className="space-y-3">
-            <section className="rounded-lg border border-ink-200 bg-ink-50 p-3">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-[10px] font-semibold uppercase tracking-[0.1em] text-ink-400">
-                  Embed coverage
-                </span>
-                <span className="text-[10px] text-ink-400">
-                  {chunkPreview.length} preview chunk{chunkPreview.length === 1 ? "" : "s"}
-                </span>
-              </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-ink-200">
-                <div
-                  className="h-full rounded-full bg-ink-900 transition-all duration-700"
-                  style={{ width: `${Math.round((liveChunkRatio ?? 0.5) * 100)}%` }}
-                />
-              </div>
-              <div className="mt-1.5 text-[11px] text-ink-500">
-                {Math.round((liveChunkRatio ?? 0.5) * 100)}% coverage
-                {liveChunkRatio === null && " (preview estimate)"}
-              </div>
-            </section>
             <div>
               <div className="text-[11px] font-medium uppercase tracking-[0.08em] text-ink-400 mb-0.5">Title</div>
               <div className="text-[13px] font-medium text-ink-900">{selectedDoc.title ?? "(untitled)"}</div>
@@ -643,35 +573,6 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
               <div className="text-[11px] font-medium uppercase tracking-[0.08em] text-ink-400 mb-1">Snippet</div>
               <p className="text-[13px] text-ink-600 leading-relaxed">{selectedDoc.snippet}</p>
             </div>
-            {chunkPreview.length > 0 && (
-              <div>
-                <div className="mb-1 text-[11px] font-medium uppercase tracking-[0.08em] text-ink-400">Chunk Stream</div>
-                <div className="space-y-2">
-                  {chunkPreview.map((chunk, idx) => (
-                    <div
-                      key={`${selectedDoc.id}-chunk-${idx}`}
-                      className="rounded-lg border border-ink-200 bg-white p-2 transition-colors duration-150 hover:border-ink-300 hover:bg-ink-50/60"
-                    >
-                      <div className="mb-1 flex items-center justify-between">
-                        <span className="text-[10px] font-semibold uppercase tracking-[0.1em] text-ink-500">
-                          Chunk {idx + 1}
-                        </span>
-                        <span className="text-[10px] text-ink-400 tabular-nums">{chunk.chars} chars</span>
-                      </div>
-                      <div className="mb-1 h-1.5 overflow-hidden rounded-full bg-ink-100">
-                        <div
-                          className="h-full rounded-full bg-ink-900 transition-all duration-700"
-                          style={{ width: `${Math.max(8, Math.min(100, Math.round((chunk.chars / 420) * 100)))}%` }}
-                        />
-                      </div>
-                      <p className="line-clamp-2 text-[11px] leading-relaxed text-ink-600">
-                        {chunk.text}
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
             <div>
               <div className="text-[11px] font-medium uppercase tracking-[0.08em] text-ink-400 mb-1">Full text</div>
               <pre className="text-[11px] whitespace-pre-wrap bg-ink-50 border border-ink-200 rounded-lg p-2.5 max-h-72 overflow-auto text-ink-600 leading-relaxed">
@@ -681,7 +582,7 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
             <div className="grid grid-cols-2 gap-2">
               {[
                 { label: "external_id", value: selectedDoc.external_id ?? "—" },
-                { label: "embedding", value: selectedDoc.embedding ? `vec(${selectedDoc.embedding.length})` : "—" },
+                { label: "passages", value: String(selectedDoc.chunk_count) },
                 { label: "source_created_at", value: selectedDoc.source_created_at ?? "—" },
                 { label: "source_updated_at", value: selectedDoc.source_updated_at ?? "—" },
               ].map(({ label, value }) => (
@@ -699,17 +600,26 @@ export default function ConnectorsTab({ projectId }: { projectId: string }) {
   );
 }
 
-function IngestBanner({ result, onDismiss }: { result: IngestResult; onDismiss: () => void }) {
+function IngestBanner({
+  result,
+  latest,
+  onDismiss,
+}: {
+  result: IngestResult;
+  latest: IngestProgressEvent | undefined;
+  onDismiss: () => void;
+}) {
   if (result.kind === "idle") return null;
   if (result.kind === "running") {
     return (
       <div className="rounded-md border border-ink-200 bg-ink-50 px-3 py-1.5 text-xs text-ink-600">
-        Pulling from Hyperspell…
+        Syncing… {latest?.message}
       </div>
     );
   }
   if (result.kind === "error") {
     const headline = (() => {
+      if (result.headline) return result.headline;
       if (result.status === 401) return "You're signed out";
       if (result.status === 404) return "Project not found";
       if (result.status && result.status >= 500) return "Backend error";
@@ -721,7 +631,7 @@ function IngestBanner({ result, onDismiss }: { result: IngestResult; onDismiss: 
         return "Reload the page and sign in again.";
       if (result.status === 404) return null;
       if (result.status && result.status >= 500) return null;
-      if (!result.status) return `Is the backend up at ${getFastApiOrigin()}?`;
+      if (!result.status && !result.headline) return `Is the backend up at ${getFastApiOrigin()}?`;
       return null;
     })();
     return (
@@ -736,29 +646,39 @@ function IngestBanner({ result, onDismiss }: { result: IngestResult; onDismiss: 
     );
   }
   // ok
-  const sourceErrors = Object.entries(result.sourceErrors);
-  const sourceCounts = Object.entries(result.sources);
-  const hasIssues = sourceErrors.length > 0 || result.writeErrors > 0;
-  const tone = hasIssues
-    ? "border-amber-200 bg-amber-50 text-amber-900"
-    : "border-emerald-200 bg-emerald-50 text-emerald-900";
+  const { inserted = 0, updated = 0, unchanged = 0, removed = 0, errors: failed = 0 } = result.counts;
+  const changes = [
+    `${inserted} new`,
+    `${updated} updated`,
+    `${unchanged} unchanged`,
+    removed > 0 && `${removed} removed`,
+    failed > 0 && `${failed} failed`,
+  ].filter(Boolean);
+  const problems = [
+    ...Object.entries(result.errors).map(([source, message]) => `${source} couldn't be synced: ${message}`),
+    ...result.notes,
+  ];
+  const tone =
+    problems.length > 0 || failed > 0
+      ? "border-amber-200 bg-amber-50 text-amber-900"
+      : "border-emerald-200 bg-emerald-50 text-emerald-900";
   return (
     <div className={`rounded-md border ${tone} px-3 py-1.5 text-xs flex items-start justify-between gap-3`}>
       <div className="min-w-0">
-        <span className="font-medium">
-          Synced {result.upserted} item{result.upserted === 1 ? "" : "s"}
-          {result.upserted > 0 && ` (${result.inserted} new, ${result.updated} updated)`}.
-        </span>
-        {sourceCounts.length > 0 && (
-          <span className="opacity-80"> · {sourceCounts.map(([s, n]) => `${s} ${n}`).join(", ")}</span>
-        )}
-        {sourceErrors.length > 0 && (
+        <span className="font-medium">Synced: {changes.join(", ")}.</span>
+        {Object.keys(result.sources).length > 0 && (
           <span className="opacity-80">
-            {" · "}
-            issues: {sourceErrors.map(([s, msg]) => `${s} (${msg.split(":")[0]})`).join(", ")}
+            {" "}
+            {Object.entries(result.sources)
+              .map(([source, n]) => `${source} ${n}`)
+              .join(", ")}
           </span>
         )}
-        {result.writeErrors > 0 && <span className="opacity-80"> · {result.writeErrors} write error{result.writeErrors === 1 ? "" : "s"}</span>}
+        {problems.map((p) => (
+          <div key={p} className="break-words">
+            {p}
+          </div>
+        ))}
       </div>
       <button onClick={onDismiss} className="hover:opacity-70 shrink-0" aria-label="Dismiss">×</button>
     </div>
@@ -812,78 +732,6 @@ function EmptyDocs({ onIngest, source }: { onIngest: () => void; source: Connect
   );
 }
 
-function ChunkingBar({
-  activeRun,
-  latestEvent,
-  livePhasePercent,
-  chunkRatio,
-  previewChunks,
-}: {
-  activeRun: IngestRun | null;
-  latestEvent: IngestProgressEvent | null;
-  livePhasePercent: number | null;
-  chunkRatio: number | null;
-  previewChunks: number;
-}) {
-  const isLive = !!activeRun;
-  // While a run is active, fill from phase percent. After it ends, settle on
-  // embed coverage ratio. If there's no run history at all, render a quiet
-  // 0% bar with no fake number.
-  const fillRatio = isLive
-    ? livePhasePercent !== null
-      ? livePhasePercent / 100
-      : 0
-    : chunkRatio;
-  const widthPct = fillRatio === null ? 0 : Math.round(fillRatio * 100);
-
-  const phaseLabel = (() => {
-    if (!isLive) return null;
-    const phase = latestEvent?.phase ?? "load";
-    return INGEST_PHASE_LABEL[phase] ?? phase;
-  })();
-
-  return (
-    <section className="relative overflow-hidden rounded-xl border border-indigo-200 bg-gradient-to-br from-indigo-50 via-violet-50 to-cyan-50 p-3 shadow-sm">
-      <div className="pointer-events-none absolute -right-12 -top-12 h-28 w-28 rounded-full bg-indigo-300/40 blur-2xl" />
-      <div className="pointer-events-none absolute -bottom-10 -left-8 h-24 w-24 rounded-full bg-cyan-300/40 blur-2xl" />
-      <div className="relative z-10">
-        <div className="mb-2 flex items-center justify-end gap-2">
-          {isLive && (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-white/70 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 shadow-sm">
-              <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              live
-            </span>
-          )}
-          <span className="rounded-full bg-white/70 px-2 py-0.5 text-[10px] text-indigo-700 shadow-sm">
-            {previewChunks} preview chunks
-          </span>
-        </div>
-        <div className="h-2 overflow-hidden rounded-full bg-white/80">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-violet-500 to-indigo-500 transition-all duration-700"
-            style={{ width: `${widthPct}%` }}
-          />
-        </div>
-        <div className="mt-1 text-[11px] text-indigo-700/90 truncate">
-          {isLive ? (
-            <>
-              {phaseLabel}
-              {latestEvent?.message && (
-                <span className="text-indigo-700/70"> · {latestEvent.message}</span>
-              )}
-              <span className="ml-1 tabular-nums">{widthPct}%</span>
-            </>
-          ) : chunkRatio === null ? (
-            <span className="text-indigo-700/60">No documents in this source yet.</span>
-          ) : (
-            <>Embed coverage {widthPct}%</>
-          )}
-        </div>
-      </div>
-    </section>
-  );
-}
-
 function mergeIngestRow(
   prev: IngestRun[],
   payload: { eventType: string; new?: unknown; old?: unknown },
@@ -908,18 +756,3 @@ function mergeIngestRow(
   }
   return prev;
 }
-
-function buildChunkPreview(text: string | null): Array<{ text: string; chars: number }> {
-  if (!text?.trim()) return [];
-  const raw = text.trim();
-  const blocks = raw
-    .split(/\n\s*\n+/)
-    .map((x) => x.replace(/\s+/g, " ").trim())
-    .filter(Boolean);
-  const seeds = blocks.length > 0 ? blocks : [raw.replace(/\s+/g, " ")];
-  return seeds.slice(0, 6).map((block) => ({
-    text: block.length > 240 ? `${block.slice(0, 240)}...` : block,
-    chars: block.length,
-  }));
-}
-

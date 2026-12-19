@@ -11,7 +11,7 @@ const MODES: { id: SubMode; label: string; icon: string; blurb: string }[] = [
     id: "connectors",
     label: "Connectors",
     icon: "🔌",
-    blurb: "Async knowledge. Slack, Drive, Notion, GitHub — pulled via Hyperspell on a 5-min cron.",
+    blurb: "Slack, Drive and Notion documents, copied here when you sync.",
   },
   {
     id: "meetings",

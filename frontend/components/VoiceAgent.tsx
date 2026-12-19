@@ -1,9 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { activeFileLabel, BriefingPanel, themeLabel, type Briefing } from "./BriefingPanel";
 import { MeetingContextBoard } from "./MeetingContextBoard";
-import { captureMeetingAudio, MeetingAudioError } from "@/lib/meetingAudio";
+import { captureMeetingAudio, captureMic, MeetingAudioError } from "@/lib/meetingAudio";
 import { connectRealtime, type ProjectContextItem, type RealtimeConnection } from "@/lib/realtime";
 import { queryProjectContext } from "@/lib/contextQuery";
 import { apiFetch, sessionHeaders } from "@/lib/api";
@@ -27,6 +27,16 @@ export function VoiceAgent({
   const [connection, setConnection] = useState<RealtimeConnection | null>(null);
   const [lastNoteCount, setLastNoteCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
+
+  // Stop listening when the page is left, even while still connecting.
+  const onPage = useRef(true);
+  useEffect(() => {
+    onPage.current = true;
+    return () => {
+      onPage.current = false;
+    };
+  }, []);
+  useEffect(() => () => connection?.close(), [connection]);
 
   async function loadBriefing() {
     setStatus("loading");
@@ -60,7 +70,7 @@ export function VoiceAgent({
       const token = await getRealtimeToken();
       if (!token.value) throw new Error("Token response missing value.");
 
-      const stream =
+      const audio =
         mode === "meet"
           ? await captureMeetingAudio().catch(async (err) => {
               if (
@@ -70,14 +80,18 @@ export function VoiceAgent({
                 setError(
                   "Tab audio was not shared. Re-pick the Google Meet tab and check Share tab audio. Falling back to mic-only for now.",
                 );
-                return navigator.mediaDevices.getUserMedia({ audio: true });
+                return captureMic();
               }
               throw err;
             })
-          : await navigator.mediaDevices.getUserMedia({ audio: true });
+          : await captureMic();
+      if (!onPage.current) {
+        audio.stop();
+        return;
+      }
 
       const realtime = await connectRealtime({
-        stream,
+        audio,
         token: token.value,
         briefingPrompt: buildBriefingPrompt(activeBriefing),
         queryContext: (query) =>
@@ -100,6 +114,10 @@ export function VoiceAgent({
         },
       });
 
+      if (!onPage.current) {
+        realtime.close();
+        return;
+      }
       setConnection(realtime);
       setStatus("listening");
     } catch (err) {
@@ -118,8 +136,7 @@ export function VoiceAgent({
   }
 
   function stopListener() {
-    connection?.close();
-    setConnection(null);
+    setConnection(null); // the effect above closes it
     setStatus(briefing ? "ready" : "idle");
   }
 
@@ -259,7 +276,7 @@ export function VoiceAgent({
 
 function buildBriefingPrompt(briefing: Briefing) {
   return [
-    "You are listening to an engineering meeting for Project Brain.",
+    "You are listening to an engineering meeting.",
     "Call search_project_context when project context would help participants understand the discussion.",
     `Project summary: ${briefing.project_summary ?? "Unknown project"}`,
     `Themes: ${(briefing.themes ?? []).map(themeLabel).join(", ")}`,

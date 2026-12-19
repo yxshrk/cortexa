@@ -5,7 +5,19 @@ export class MeetingAudioError extends Error {
   }
 }
 
-export async function captureMeetingAudio(): Promise<MediaStream> {
+/** Audio to listen to. `stop` releases everything that was opened to get it. */
+export type AudioCapture = {
+  stream: MediaStream;
+  stop: () => void;
+};
+
+export async function captureMic(): Promise<AudioCapture> {
+  const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+  return { stream: mic, stop: () => stopTracks(mic) };
+}
+
+/** A browser tab's audio mixed with the microphone. */
+export async function captureMeetingAudio(): Promise<AudioCapture> {
   if (typeof navigator === "undefined" || !navigator.mediaDevices) {
     throw new MeetingAudioError("MEDIA_DEVICES_UNAVAILABLE");
   }
@@ -24,7 +36,13 @@ export async function captureMeetingAudio(): Promise<MediaStream> {
     throw new MeetingAudioError("TAB_AUDIO_MISSING");
   }
 
-  const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+  let mic: MediaStream;
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (error) {
+    stopTracks(display);
+    throw error;
+  }
   const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
   const ctx = new AudioContextCtor();
   const dest = ctx.createMediaStreamDestination();
@@ -32,7 +50,18 @@ export async function captureMeetingAudio(): Promise<MediaStream> {
   ctx.createMediaStreamSource(display).connect(dest);
   ctx.createMediaStreamSource(mic).connect(dest);
 
-  return dest.stream;
+  return {
+    stream: dest.stream,
+    // Stopping the mixed stream alone would leave the tab and the mic recording.
+    stop: () => {
+      [display, mic, dest.stream].forEach(stopTracks);
+      void ctx.close();
+    },
+  };
+}
+
+function stopTracks(stream: MediaStream) {
+  stream.getTracks().forEach((track) => track.stop());
 }
 
 declare global {
