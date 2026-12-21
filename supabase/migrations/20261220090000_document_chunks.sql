@@ -178,6 +178,7 @@ begin
          source_created_at = excluded.source_created_at, source_updated_at = excluded.source_updated_at,
          ts = coalesce(d.ts, old.ts),  -- an undated document keeps the day we first saw it
          chunk_count = excluded.chunk_count, ingested_at = now()
+  -- xmax is 0 only on a row this statement inserted, not on one it updated.
   returning id, xmax = 0 into doc_id, is_new;
 
   delete from document_chunks where document_id = doc_id;

@@ -52,6 +52,8 @@ begin
    where i.knowledge_document_id = doc_id
      and not exists (select 1 from generated_actions a where a.plan_item_id = i.id);
 
+  -- clock_timestamp(), not now(): now() is the same for the whole transaction,
+  -- and the items' times keep them in the order the model wrote them.
   for item in select value from jsonb_array_elements(p_items) loop
     insert into plan_items (knowledge_document_id, project_id, generation_run_id, category, title,
                             description, next_step, confidence, code_refs, generated_at)
