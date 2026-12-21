@@ -86,10 +86,11 @@ def end_meeting(
         sb.table("meetings").select("*").eq("id", meeting_id).limit(1).execute()
     )
     rows = existing.data or []
+    not_found = f"meeting {meeting_id} not found"
     if not rows:
-        raise HTTPException(404, f"meeting {meeting_id} not found")
+        raise HTTPException(404, not_found)
     current = rows[0]
-    access.require_project(sb, user, current.get("project_id"))
+    access.require_project(sb, user, current.get("project_id"), not_found=not_found)
 
     if current.get("status") == "ended":
         return _to_response(current)

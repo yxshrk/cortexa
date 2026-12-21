@@ -43,14 +43,14 @@ def connect_start(
 ) -> ConnectStartResponse:
     """Mint a Hyperspell OAuth URL for `(projectId, source)`.
 
-    Lazily provisions `projects.hyperspell_user_id` (`pri-<projectId>` style)
-    on first call per project.
+    Stores the project's Hyperspell user id (``hyperspell.user_id_for``) on the
+    first call for a project.
     """
     project = access.require_project(sb, user, body.projectId)
 
     user_id = project.get("hyperspell_user_id")
     if not user_id:
-        user_id = f"pri-{body.projectId}"
+        user_id = hyperspell.user_id_for(body.projectId)
         supabase_writer.set_hyperspell_user_id(sb, body.projectId, user_id)
         log.info("provisioned hyperspell_user_id=%s for project=%s", user_id, body.projectId)
 
@@ -135,7 +135,7 @@ async def list_integrations(
     """Wraps `client.integrations.list()`. Returns Hyperspell's full catalog
     so the frontend can surface new connectors as Hyperspell adds them."""
     project = await asyncio.to_thread(access.require_project, sb, user, projectId)
-    user_id = project.get("hyperspell_user_id") or f"pri-{projectId}"
+    user_id = project.get("hyperspell_user_id") or hyperspell.user_id_for(projectId)
     try:
         return await hyperspell.list_integrations(user_id)
     except Exception as e:

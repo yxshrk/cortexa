@@ -55,6 +55,7 @@ from services import (
     hyperspell,
     meeting_note_embeddings,
 )
+from settings import get_settings
 
 router = APIRouter(prefix="/context", tags=["context"])
 log = logging.getLogger(__name__)
@@ -134,8 +135,8 @@ async def context_query(
     )
     if local.rows is None and not live:
         raise HTTPException(503, "search is unavailable right now")
-    rows = _merge(local.rows or [], live, body.k)
-    if local.complete:
+    rows = _merge(local.rows or [], live or [], body.k)
+    if local.complete and live is not None:  # both searches answered in full
         _cache_put(_query_cache, cache_key, rows, QUERY_CACHE_TTL_S, now)
     return [ContextItem(**row) for row in rows]
 
@@ -183,16 +184,21 @@ async def _bounded_backfill(sb: Client, project_id: str) -> None:
 
 async def _search_hyperspell(
     hyperspell_user_id: str | None, query: str, k: int
-) -> list[hyperspell.SearchHit]:
-    """Best-effort live search with a hard timeout. Never raises.
+) -> list[hyperspell.SearchHit] | None:
+    """Best-effort live search with a hard timeout. Never raises. Returns None
+    if it was late or failed, and [] if Hyperspell isn't set up (no key, or
+    nothing connected for this project).
 
     The SDK is synchronous and runs in a worker thread; wait_for stops waiting
     after the timeout but can't cancel the thread itself.
     """
-    if not hyperspell_user_id:
+    if not hyperspell_user_id or not get_settings().hyperspell_key:
         return []
     try:
         return await asyncio.wait_for(
+            # Half as many: what Hyperspell has is mostly synced into our own
+            # search already, so its part is what changed since the last sync,
+            # and a smaller answer comes back sooner.
             hyperspell.live_search(
                 hyperspell_user_id=hyperspell_user_id, query=query, max_results=max(1, k // 2)
             ),
@@ -202,7 +208,7 @@ async def _search_hyperspell(
         log.info("/context/query: hyperspell timeout (%.2fs)", HYPERSPELL_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001
         log.warning("/context/query: hyperspell failed: %s", e)
-    return []
+    return None
 
 
 def _merge(local: list[dict[str, Any]], live: list[hyperspell.SearchHit], k: int) -> list[dict[str, Any]]:

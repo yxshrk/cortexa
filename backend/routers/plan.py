@@ -29,7 +29,6 @@ import asyncio
 import logging
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
-from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -46,7 +45,7 @@ from services import (
     synthesizer,
 )
 from services.github_app import GitHubError, get_github_app
-from services.llm import EmitFn
+from services.progress import EmitFn
 from services.sources import label_sources
 from services.workspace import Workspace
 
@@ -132,11 +131,7 @@ async def generate_plan(
 
     try:
         run_id = await asyncio.to_thread(
-            _insert_run,
-            sb,
-            body.projectId,
-            week_start,
-            body.idempotency_key or str(uuid4()),
+            runs.insert_run, sb, body.projectId, RUN_KIND, week_start, body.idempotency_key
         )
     except Exception as e:
         if not runs.is_unique_violation(e):
@@ -227,7 +222,7 @@ async def _run_pipeline(
     cutoff = (datetime.now(UTC) - timedelta(days=LOOKBACK_DAYS)).isoformat()
 
     # ── load ─────────────────────────────────────────────────────────────
-    notes, context = await asyncio.gather(
+    notes, documents = await asyncio.gather(
         asyncio.to_thread(_select_recent, sb, "meeting_notes", "id,type,text,ts", project_id, cutoff),
         asyncio.to_thread(
             _select_recent,
@@ -243,9 +238,9 @@ async def _run_pipeline(
             "phase": "load",
             "kind": "end",
             "message": f"Loaded {_plural(len(notes), 'meeting note')} and "
-            f"{_plural(len(context), 'project_context row')}",
+            f"{_plural(len(documents), 'document')}",
             "percent": PCT_AFTER_LOAD,
-            "extra": {"notes": len(notes), "context": len(context)},
+            "extra": {"notes": len(notes), "documents": len(documents)},
         }
     )
 
@@ -258,7 +253,7 @@ async def _run_pipeline(
             "percent": PCT_AFTER_LOAD,
         }
     )
-    synthesis = await synthesizer.synthesize(notes=notes, context=context, emit=emit)
+    synthesis = await synthesizer.synthesize(notes=notes, documents=documents, emit=emit)
     doc = synthesis.document
     await emit(
         {
@@ -288,11 +283,9 @@ async def _run_pipeline(
         }
     )
     sources = label_sources(
-        notes, context, shown={*synthesis.note_ids, *synthesis.context_ids}
+        notes, documents, shown={*synthesis.note_ids, *synthesis.document_ids}
     )
     plan_items = await categorizer.categorize(doc, sources, emit=emit)
-    repo = await _load_repository(sb, project_id, user_id, emit)
-
     await emit(
         {
             "phase": "categorize",
@@ -304,13 +297,16 @@ async def _run_pipeline(
     )
 
     # ── draft actions, then save everything at once ──────────────────────
+    repo = await _load_repository(sb, project_id, user_id, emit)  # for file suggestions
     items = await _draft_all(plan_items, repo, emit)
     document = {
         **doc,
         "source_meeting_note_ids": synthesis.note_ids,
-        "source_project_context_ids": synthesis.context_ids,
+        "source_project_context_ids": synthesis.document_ids,
     }
     params = {"p_run_id": run_id, "p_week_end": week_end.isoformat(), "p_document": document, "p_items": items}
+    # save_plan replaces the week's plan and marks this run ready in one
+    # transaction. It saves nothing if the run is no longer active (reaped).
     doc_id = (await asyncio.to_thread(sb.rpc("save_plan", params).execute)).data
     if not doc_id:
         raise RuntimeError("the run was stopped before its plan was saved")
@@ -380,28 +376,6 @@ async def _draft_all(
 
 
 # ─── DB helpers (sync; always called via asyncio.to_thread) ───────────────────
-def _insert_run(sb: Client, project_id: str, week_start: date, idem_key: str) -> str:
-    rows = (
-        sb.table("generation_runs")
-        .insert(
-            {
-                "project_id": project_id,
-                "kind": RUN_KIND,
-                "week_start": week_start.isoformat(),
-                "idempotency_key": idem_key,
-                "status": "running",
-                "started_at": runs.now_iso(),
-            }
-        )
-        .execute()
-        .data
-        or []
-    )
-    if not rows or not rows[0].get("id"):
-        raise RuntimeError("generation_runs insert returned no id")
-    return str(rows[0]["id"])
-
-
 def _select_run_by_idem_key(
     sb: Client, project_id: str, week_start: date, idem_key: str
 ) -> dict[str, Any] | None:

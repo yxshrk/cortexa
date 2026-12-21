@@ -20,6 +20,7 @@ import logging
 from typing import Any
 
 from services import llm
+from services.progress import EmitFn
 from services.sources import Source
 
 log = logging.getLogger(__name__)
@@ -102,12 +103,12 @@ MAX_SOURCES = 4
 
 
 async def categorize(
-    doc: dict[str, Any], sources: list[Source], *, emit: llm.EmitFn | None = None
+    doc: dict[str, Any], sources: list[Source], *, emit: EmitFn | None = None
 ) -> list[dict[str, Any]]:
     """Return validated partial ``plan_items`` rows. Raises on LLM failure.
 
-    Caller fills knowledge_document_id, project_id, generation_run_id and
-    code_refs, and stores each item's ``sources`` as plan_item_sources rows.
+    The caller adds ``code_refs``. ``save_plan`` (SQL) fills in the ids and
+    stores each item's ``sources`` as plan_item_sources rows.
     """
     out = await llm.call_with_tool(
         system=SYSTEM,

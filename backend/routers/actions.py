@@ -54,10 +54,11 @@ async def execute_action(
     sb: Client = Depends(get_supabase),
     github: GitHubApp | None = Depends(get_github_app),
 ) -> ExecuteResponse:
+    not_found = f"action {action_id} not found"
     action = await asyncio.to_thread(_get_action, sb, action_id)
     if action is None:
-        raise HTTPException(404, f"action {action_id} not found")
-    await asyncio.to_thread(access.require_project, sb, user, action["project_id"])
+        raise HTTPException(404, not_found)
+    await asyncio.to_thread(access.require_project, sb, user, action["project_id"], not_found=not_found)
     if action["status"] == "executed" and action.get("external_url"):
         return ExecuteResponse(externalUrl=action["external_url"], status="executed")
     if action["action_type"] != "github_pr":

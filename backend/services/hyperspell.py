@@ -42,7 +42,11 @@ HYPERSPELL_SUPPORTED_DB_SOURCES: frozenset[str] = frozenset(DB_TO_HS_SOURCE.keys
 
 @dataclass
 class HyperspellItem:
-    """Normalized item we ingest into project_context."""
+    """One document from Hyperspell, ready to save.
+
+    The field names are project_context's column names: ``save_document`` (SQL)
+    copies them across by name, so renaming one here needs the column renamed.
+    """
     source: DBSource
     external_id: str
     title: str | None
@@ -54,6 +58,18 @@ class HyperspellItem:
 
 
 # ─── client construction ──────────────────────────────────────────────────────
+def user_id_for(project_id: str) -> str:
+    """The id Hyperspell knows a project by.
+
+    Hyperspell keeps connected accounts per user id, and the id is ours to
+    choose. Cortexa uses one per project, so everyone in a project shares its
+    Slack, Drive and Notion connections. Any unique string works; this one is a
+    fixed prefix and the project id. It is stored on the project
+    (``projects.hyperspell_user_id``) the first time someone connects.
+    """
+    return f"pri-{project_id}"
+
+
 def get_client(hyperspell_user_id: str):
     s = get_settings()
     if not s.hyperspell_key:

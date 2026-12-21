@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from dependencies import get_supabase
 from routers import context
 from services import embeddings, hyperspell, meeting_note_embeddings
+from settings import get_settings
 from tests.conftest import AUTH
 
 
@@ -64,10 +65,15 @@ def client(sb, monkeypatch):
     async def fake_backfill(*_a, **_k):
         return {"updated": 0}
 
+    async def nothing_found(**_k):  # Hyperspell answers, with nothing
+        return []
+
     monkeypatch.setattr(embeddings, "embed_one", fake_embed)
     monkeypatch.setattr(
         meeting_note_embeddings, "backfill_missing_meeting_note_embeddings", fake_backfill
     )
+    monkeypatch.setattr(hyperspell, "live_search", nothing_found)
+    monkeypatch.setattr(get_settings(), "hyperspell_key", "test-key")
     context._query_cache.clear()
     app = FastAPI()
     app.include_router(context.router)
@@ -118,11 +124,7 @@ def test_hyperspell_failure_degrades_to_local(client, monkeypatch):
     assert r.status_code == 200 and len(r.json()) == 1
 
 
-def test_cached_answer_is_not_reused_for_a_larger_k(client, sb, monkeypatch):
-    async def no_hyperspell(**_k):
-        raise RuntimeError("off")
-
-    monkeypatch.setattr(hyperspell, "live_search", no_hyperspell)
+def test_cached_answer_is_not_reused_for_a_larger_k(client, sb):
     sb.rpcs["search_project"] = lambda p: [_row(id=f"d{i}", rank_score=1 / (61 + i)) for i in range(p["p_limit"])]
     small = client.post("/context/query", json={"projectId": "p1", "query": "ship", "k": 2})
     large = client.post("/context/query", json={"projectId": "p1", "query": "ship", "k": 5})
@@ -155,6 +157,29 @@ def test_without_embeddings_the_search_uses_words_and_is_not_cached(client, sb, 
     assert [p["q_emb"] is None for p in seen] == [True, False]
     ask(client)
     assert len(seen) == 2  # the complete answer was cached
+
+
+def test_an_answer_without_hyperspell_is_not_cached(client, sb, monkeypatch):
+    calls = []
+
+    async def broken(**_k):
+        calls.append(1)
+        raise RuntimeError("hyperspell 500")
+
+    monkeypatch.setattr(hyperspell, "live_search", broken)
+    ask(client)
+    ask(client)
+    assert len(calls) == 2  # asked again, not served the partial answer
+
+
+def test_without_hyperspell_set_up_answers_are_still_cached(client, sb, monkeypatch):
+    seen = []
+    answer = sb.rpcs["search_project"]
+    sb.rpcs["search_project"] = lambda p: seen.append(p) or answer(p)
+    monkeypatch.setattr(get_settings(), "hyperspell_key", None)
+    ask(client)
+    ask(client)
+    assert len(seen) == 1
 
 
 def test_a_search_that_failed_says_so(client, sb, monkeypatch):

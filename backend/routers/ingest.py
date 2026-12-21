@@ -16,7 +16,6 @@ import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
@@ -24,7 +23,7 @@ from supabase import Client
 
 from dependencies import User, get_current_user, get_supabase
 from services import access, chunks, embeddings, hyperspell, progress, runs, supabase_writer
-from services.llm import EmitFn
+from services.progress import EmitFn
 
 router = APIRouter(prefix="/ingest", tags=["ingest"])
 log = logging.getLogger(__name__)
@@ -65,10 +64,11 @@ def delete_project_context_document(
     existed before reporting success. Re-running ingest will re-pull it
     from Hyperspell, which is the intended escape hatch.
     """
+    not_found = f"document {document_id} not found"
     existing = sb.table("project_context").select("project_id").eq("id", document_id).limit(1).execute()
     if not (existing.data or []):
-        raise HTTPException(404, f"document {document_id} not found")
-    access.require_project(sb, user, existing.data[0]["project_id"])
+        raise HTTPException(404, not_found)
+    access.require_project(sb, user, existing.data[0]["project_id"], not_found=not_found)
     sb.table("project_context").delete().eq("id", document_id).execute()
     return DeleteDocumentResponse(deleted=True, id=document_id)
 
@@ -90,7 +90,8 @@ class SourceResult:
     removed: int = 0
     failed: int = 0
     passages: int = 0
-    error: str | None = None
+    error: str | None = None  # the whole source failed
+    last_error: str | None = None  # why the last document that failed to save did
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -127,11 +128,9 @@ async def ingest_hyperspell(
     """
     project = await asyncio.to_thread(access.require_project, sb, user, body.projectId)
 
-    user_id = project.get("hyperspell_user_id") or f"pri-{body.projectId}"
+    hs_user = project.get("hyperspell_user_id") or hyperspell.user_id_for(body.projectId)
     if not project.get("hyperspell_user_id"):
-        await asyncio.to_thread(
-            supabase_writer.set_hyperspell_user_id, sb, body.projectId, user_id
-        )
+        await asyncio.to_thread(supabase_writer.set_hyperspell_user_id, sb, body.projectId, hs_user)
 
     # Release the index slot held by any run orphaned by a restart/crash.
     await asyncio.to_thread(
@@ -140,7 +139,8 @@ async def ingest_hyperspell(
 
     started_at = runs.now_iso()
     try:
-        run_id = await asyncio.to_thread(_insert_run, sb, body.projectId, started_at)
+        today = datetime.now(UTC).date()  # a sync's window is its day
+        run_id = await asyncio.to_thread(runs.insert_run, sb, body.projectId, RUN_KIND, today)
     except Exception as e:
         if not runs.is_unique_violation(e):
             log.exception("generation_runs insert (kind=ingest) failed")
@@ -161,7 +161,7 @@ async def ingest_hyperspell(
         _run_ingest_pipeline_safe,
         project_id=body.projectId,
         run_id=str(run_id),
-        hyperspell_user_id=user_id,
+        hyperspell_user_id=hs_user,
     )
 
     return IngestStartResponse(runId=str(run_id), status="running", started_at=started_at)
@@ -296,7 +296,7 @@ async def _sync_source(sb: Client, project_id: str, hyperspell_user_id: str, sou
                 except Exception as e:  # noqa: BLE001 — one bad document shouldn't lose the rest
                     log.warning("saving %s %s failed: %s", source, item.external_id, e)
                     result.failed += 1
-                    result.notes = [f"last error: {e}"[:200]]
+                    result.last_error = str(e)[:200]
                     return
             result.passages += passages
             if is_new:
@@ -306,7 +306,9 @@ async def _sync_source(sb: Client, project_id: str, hyperspell_user_id: str, sou
 
         await asyncio.gather(*(save(i) for i in items))
         if result.failed and not result.documents:
-            raise RuntimeError(", ".join(result.notes) or "no document could be saved")
+            raise RuntimeError(result.last_error or "no document could be saved")
+        if result.last_error:
+            result.notes.append(f"last error: {result.last_error}")
 
         # Remove documents whose text was cleared, and those that are gone. Only
         # a complete list can show the second. An empty list more likely means
@@ -344,25 +346,3 @@ async def _save(
     }
     rows = [{"text": p, "embedding": v} for p, v in zip(passages, vectors, strict=True)]
     return await asyncio.to_thread(supabase_writer.save_document, sb, document, rows), len(passages)
-
-
-def _insert_run(sb: Client, project_id: str, started_at: str) -> str:
-    rows = (
-        sb.table("generation_runs")
-        .insert(
-            {
-                "project_id": project_id,
-                "kind": RUN_KIND,
-                "week_start": datetime.now(UTC).date().isoformat(),
-                "idempotency_key": str(uuid4()),
-                "status": "running",
-                "started_at": started_at,
-            }
-        )
-        .execute()
-        .data
-        or []
-    )
-    if not rows or not rows[0].get("id"):
-        raise RuntimeError("generation_runs insert returned no id")
-    return str(rows[0]["id"])

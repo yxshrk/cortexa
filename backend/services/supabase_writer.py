@@ -1,4 +1,8 @@
-"""Thin wrappers for the small handful of Supabase writes the backend does."""
+"""Small reads and writes of projects and documents that several modules share.
+
+Writes that must happen together are SQL functions (``save_document`` here,
+``save_plan``, the fix queue's) so they run in one transaction.
+"""
 from __future__ import annotations
 
 from typing import Any

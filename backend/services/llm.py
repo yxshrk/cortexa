@@ -31,11 +31,11 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
 from typing import Any
 
 from openai import AsyncOpenAI, NotFoundError
 
+from services.progress import EmitFn
 from settings import get_settings
 
 log = logging.getLogger(__name__)
@@ -48,8 +48,6 @@ DEFAULT_MAX_TOKENS = 4096
 # call stall a background run for most of an hour across retries.
 REQUEST_TIMEOUT_S = 120.0
 MAX_RETRIES = 2
-
-EmitFn = Callable[[dict[str, Any]], Awaitable[None]]
 
 _client: AsyncOpenAI | None = None
 # After the first successful call we remember which model worked so we don't
@@ -173,7 +171,7 @@ async def call_with_tool(
             continue
         except Exception as e:
             last_err = e
-            # Some accounts return 400 instead of 404 for model gating. Retry once.
+            # Some accounts return 400 instead of 404 for a model they can't use: try the next one.
             text = repr(e).lower()
             if "model" in text and "does not" in text:
                 log.info("model %s rejected; falling back: %s", model, e)
