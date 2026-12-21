@@ -33,10 +33,10 @@ lib/
   db.ts                            row types and helpers that several tabs share
   connectors.ts                    the apps a project can connect
   github.ts                        GitHub connect flow
-  realtime.ts                      WebRTC handshake + session config (gpt-realtime, transcription, VAD)
+  voiceSession.ts                  the meeting's OpenAI Realtime session: WebRTC, transcription, VAD, the search tool
   meetingAudio.ts                  mixes meeting-tab audio and mic into one stream
   voiceNoteSchema.ts               strict JSON schema for extracted notes
-  contextQuery.ts                  /context/query client
+  contextQuery.ts                  /context/query client and its result type
 ```
 
 Users sign in with Supabase Auth (GitHub or an email link). The browser then reads tables directly as that user, limited by RLS to their projects, and subscribes to Realtime for live progress, notes and action status. It can insert only into `meeting_notes` and `meeting_transcript_chunks` (enforced by RLS and grants). Everything else goes through the FastAPI backend.
@@ -56,6 +56,8 @@ pnpm lint && pnpm typecheck && pnpm test
 | `NEXT_PUBLIC_FASTAPI_URL` | Backend base URL (default `http://localhost:8000`) |
 | `OPENAI_API_KEY` | Server-only, used by `/api/voice/summarize` |
 
+`/api/voice/summarize` checks the login, not project membership. It reads no project data, and the browser saves the notes it returns under the user's own session, where row-level security checks membership.
+
 ## Ownership
 
-The voice client (`VoiceAgent.tsx`, `lib/realtime.ts`, `lib/meetingAudio.ts`, `lib/voiceNoteSchema.ts`, `/api/voice/summarize`, the context board and `BriefingPanel`) was built by Yudong. The Connectors, Knowledge Doc and Actions views were built by Yash.
+The voice client (`VoiceAgent.tsx`, `lib/voiceSession.ts`, `lib/meetingAudio.ts`, `lib/voiceNoteSchema.ts`, `/api/voice/summarize`, the context board and `BriefingPanel`) was built by Yudong. The Connectors, Knowledge Doc and Actions views were built by Yash.

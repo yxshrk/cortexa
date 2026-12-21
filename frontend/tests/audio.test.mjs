@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import { captureMeetingAudio } from "../lib/meetingAudio.ts";
-import { connectRealtime } from "../lib/realtime.ts";
+import { connectRealtime } from "../lib/voiceSession.ts";
 
 let live, contextsOpen, micAllowed;
 
