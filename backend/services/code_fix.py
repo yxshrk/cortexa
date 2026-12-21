@@ -1,8 +1,14 @@
 """The github_pr action end to end, in two stages run by ``worker.py``.
 
-  write     repo -> Claude -> branch -> draft PR
-  watch_ci  wait for the PR's checks; if one fails, give Claude the log and
-            push a correction to the same PR, at most ``MAX_REPAIRS`` times
+  write  repo -> Claude -> branch -> draft PR
+  ci     wait for the PR's checks; if one fails, give Claude the log and push a
+         correction to the same PR, at most ``MAX_REPAIRS`` times
+
+Waiting isn't a loop in this process. While checks are running, the ``ci`` stage
+hands the job back to the queue with a delay (``_wait``: ``CI_POLL_SECONDS``),
+and a worker picks it up again when it is due. So a restart loses nothing, and
+no worker sits idle while CI runs. "Repair" in the code and "correction" in the
+UI are the same thing.
 
 Each stage can be run again from the start after a crash: a PR that was already
 opened or a correction that was already pushed is found on GitHub and kept.

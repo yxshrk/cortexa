@@ -17,14 +17,13 @@ export function ActionPayload({ type, payload }: { type: ActionType; payload: Pa
   }
 }
 
+// No branch: it is named when the fix runs, not when the task is drafted.
 function GitHubPreview({ payload }: { payload: Payload }) {
-  const branch = text(payload.branch) || text(payload.head_branch);
   const files = list(payload.files_to_touch ?? payload.files)
     .map((f) => text(f) || text((f as { path?: unknown } | null)?.path))
     .filter(Boolean);
   return (
     <div className="text-[11px] text-ink-400 space-y-0.5 font-mono">
-      {branch && <div>branch: {branch}</div>}
       {files.length > 0 && (
         <div className="break-all">
           files: {files.slice(0, 2).join(", ")}

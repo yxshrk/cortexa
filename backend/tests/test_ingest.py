@@ -133,6 +133,22 @@ def test_a_source_that_fails_is_reported_and_the_rest_is_synced(sb, monkeypatch,
     assert any("notion: failed" in e["message"] for e in run["progress"])
 
 
+def test_every_warning_about_a_source_is_kept(sb, monkeypatch, server):
+    server.docs.append(doc("c", "Third"))
+    monkeypatch.setattr(ingest, "MAX_DOCUMENTS", 2)
+    save = sb.rpcs["save_document"]
+
+    def save_all_but_b(p):
+        if p["p_document"]["external_id"] == "b":
+            raise RuntimeError("disk full")
+        return save(p)
+
+    sb.rpcs["save_document"] = save_all_but_b
+    run, last = sync(sb, monkeypatch)
+    assert run["status"] == "ready"
+    assert last["extra"]["notes"] == ["slack: only the first 2 were synced", "slack: last error: disk full"]
+
+
 def test_a_sync_where_everything_fails_is_an_error(sb, monkeypatch, server):
     server.down |= {"slack", "google_drive", "notion"}
     run, _ = sync(sb, monkeypatch)

@@ -21,7 +21,8 @@ LEASE_SECONDS = 120
 HEARTBEAT_SECONDS = 30
 SAVE_TIMEOUT_SECONDS = 20
 SAVE_RETRIES = (1, 3, 6)
-# A job may take its worker down this many times and still be tried again.
+# When a worker dies, another takes its job over, at most this many times in a
+# row: the third crash ends the job. Finishing a stage resets the count.
 MAX_CRASHES = 2
 MAX_WRITING_PER_USER = 2
 

@@ -4,30 +4,15 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
-import pytest
-
 from services import embeddings, progress
 
 
 # ─── progress trace ───────────────────────────────────────────────────────────
-@pytest.fixture(autouse=True)
-def _reset_rpc_flag(monkeypatch):
-    monkeypatch.setattr(progress, "_rpc_available", True)
-
-
 def test_append_uses_atomic_rpc_when_installed(sb):
     calls = []
     sb.rpcs[progress.APPEND_RPC] = lambda params: calls.append(params) or []
     progress.append_event(sb, "r1", {"phase": "load", "kind": "start"})
     assert calls and calls[0]["p_run_id"] == "r1" and "ts" in calls[0]["p_event"]
-
-
-def test_append_falls_back_when_rpc_missing(sb):
-    sb.tables["generation_runs"] = [{"id": "r1", "progress": []}]
-    progress.append_event(sb, "r1", {"phase": "load", "kind": "start"})
-    progress.append_event(sb, "r1", {"phase": "load", "kind": "end"})
-    assert [e["kind"] for e in sb.tables["generation_runs"][0]["progress"]] == ["start", "end"]
-    assert progress._rpc_available is False
 
 
 def test_append_never_raises(sb):

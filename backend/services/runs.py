@@ -4,6 +4,13 @@ Both background jobs follow the same lifecycle:
 
     insert status='running'  →  background task  →  status='ready' | 'error'
 
+A sync's run is marked ready by ``finish_run``. A plan's is marked ready by the
+SQL function ``save_plan``, in the same transaction that saves the plan, so a
+plan can't be half saved under a finished run.
+
+``week_start`` is the window a run belongs to: a plan's ISO week, or for a
+sync, the day it started.
+
 The partial unique index ``generation_runs_one_active_uniq`` on
 ``(project_id, week_start, kind) WHERE status IN ('queued','running')`` is the
 idempotency guard: a second concurrent start for the same window fails with
@@ -24,7 +31,8 @@ so a late writer can't resurrect a reaped run.
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from uuid import uuid4
 
 from supabase import Client
 
@@ -48,6 +56,31 @@ def is_unique_violation(err: Exception) -> bool:
     """True if a PostgREST error wraps Postgres 23505 (unique_violation)."""
     text = repr(err).lower()
     return "23505" in text or "duplicate key" in text or "unique constraint" in text
+
+
+def insert_run(sb: Client, project_id: str, kind: str, week_start: date, idempotency_key: str | None = None) -> str:
+    """Insert a running run and return its id. Raises a unique violation (see
+    ``is_unique_violation``) if the project already has an active run of this
+    kind in this window."""
+    rows = (
+        sb.table("generation_runs")
+        .insert(
+            {
+                "project_id": project_id,
+                "kind": kind,
+                "week_start": week_start.isoformat(),
+                "idempotency_key": idempotency_key or str(uuid4()),
+                "status": "running",
+                "started_at": now_iso(),
+            }
+        )
+        .execute()
+        .data
+        or []
+    )
+    if not rows or not rows[0].get("id"):
+        raise RuntimeError("generation_runs insert returned no id")
+    return str(rows[0]["id"])
 
 
 def finish_run(sb: Client, run_id: str) -> None:

@@ -4,6 +4,7 @@ How parts of Cortexa work, and research notes on external systems. The original 
 
 | File | Topic |
 |---|---|
+| [`walkthrough.md`](./walkthrough.md) | The five main flows, step by step through the code: sign-in and access, sync, a meeting, the weekly plan, a code fix. Start here. |
 | [`github-code-fixes.md`](./github-code-fixes.md) | From an approved action to a draft PR: design, limits and setup. |
 | [`code-map.md`](./code-map.md) | How Cortexa works out what uses what in a repository. |
 | [`hyperspell.md`](./hyperspell.md) | How Cortexa uses Hyperspell, and what to know about its SDK. |

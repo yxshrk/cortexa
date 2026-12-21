@@ -2,7 +2,7 @@
 
 import type { Edge, Node } from "@xyflow/react";
 import { LiveContextDiagram } from "./LiveContextDiagram";
-import type { ProjectContextItem } from "@/lib/realtime";
+import type { ContextItem } from "@/lib/contextQuery";
 
 const SOURCE_COLORS: Record<string, string> = {
   meeting: "#dbeafe",
@@ -13,7 +13,7 @@ const SOURCE_COLORS: Record<string, string> = {
   github: "#e0e7ff",
 };
 
-function toGraph(query: string | null, items: ProjectContextItem[]): {
+function toGraph(query: string | null, items: ContextItem[]): {
   nodes: Node[];
   edges: Edge[];
 } {
@@ -39,9 +39,7 @@ function toGraph(query: string | null, items: ProjectContextItem[]): {
     id: `item-${index}`,
     position: { x: 320, y: index * 88 },
     data: {
-      label: `${item.source}${item.score ? ` · ${Math.round(item.score * 100)}%` : ""}\n${
-        item.title ?? item.code_path ?? item.snippet ?? "Context item"
-      }`,
+      label: `${item.source}\n${item.title ?? item.snippet ?? "Context item"}`,
     },
     type: "default",
     style: {
@@ -68,7 +66,7 @@ export function MeetingContextBoard({
   items,
 }: {
   query: string | null;
-  items: ProjectContextItem[];
+  items: ContextItem[];
 }) {
   const graph = toGraph(query, items);
 
@@ -90,14 +88,9 @@ export function MeetingContextBoard({
                   <span className="text-xs font-semibold uppercase text-ink-400">
                     {item.source}
                   </span>
-                  {typeof item.score === "number" && (
-                    <span className="text-xs text-ink-400">
-                      {Math.round(item.score * 100)}%
-                    </span>
-                  )}
                 </div>
                 <div className="mt-1 text-sm font-medium text-ink-900">
-                  {item.title ?? item.code_path ?? "Context item"}
+                  {item.title ?? "Context item"}
                 </div>
                 {item.snippet && (
                   <p className="mt-1 line-clamp-2 text-sm text-ink-500">

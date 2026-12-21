@@ -50,6 +50,8 @@ flowchart LR
   DB -- "Realtime: progress, notes, status" --> UI
 ```
 
+To follow each flow through the code, function by function, see the [walkthrough](docs/walkthrough.md).
+
 ### Design decisions worth reading
 
 | Decision | Where |
@@ -86,7 +88,7 @@ backend/            FastAPI service: routers/ (HTTP), services/ (pipeline stages
 frontend/           Next.js app, voice client (components/VoiceAgent.tsx, lib/realtime.ts)
 supabase/           migration_to_v2.sql (base schema) + migrations/ (applied in order)
 data/               demo seed data + seed.py
-docs/               GitHub code fixes (design + setup), Hyperspell notes; docs/hackathon/ holds the original PRD and day-of plans
+docs/               a walkthrough of the five main flows through the code, GitHub code fixes (design + setup), Hyperspell notes; docs/hackathon/ holds the original PRD and day-of plans
 ```
 
 ## Running it locally

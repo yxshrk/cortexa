@@ -1,19 +1,14 @@
+/**
+ * The meeting's voice session: a WebRTC connection to OpenAI's Realtime API that
+ * transcribes the call and lets the model search the project mid-meeting.
+ * (Not Supabase Realtime, which keeps the tabs' rows live: see useProjectRows.)
+ */
+import type { ContextItem } from "./contextQuery";
 import type { AudioCapture } from "./meetingAudio";
 
 export type RealtimeTranscriptEvent =
   | { type: "delta"; text: string }
   | { type: "completed"; text: string };
-
-export type ProjectContextItem = {
-  source: string;
-  title?: string | null;
-  snippet?: string | null;
-  url?: string | null;
-  ts?: string | null;
-  score?: number;
-  code_path?: string | null;
-  code_lines?: string | null;
-};
 
 export type RealtimeConnection = {
   close: () => void;
@@ -23,9 +18,9 @@ export type ConnectRealtimeOptions = {
   audio: AudioCapture;
   token: string;
   briefingPrompt: string;
-  queryContext: (query: string) => Promise<ProjectContextItem[]>;
+  queryContext: (query: string) => Promise<ContextItem[]>;
   onTranscript: (event: RealtimeTranscriptEvent) => void;
-  onContextItems: (query: string, items: ProjectContextItem[]) => void;
+  onContextItems: (query: string, items: ContextItem[]) => void;
   onError: (error: Error) => void;
 };
 

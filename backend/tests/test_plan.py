@@ -45,7 +45,7 @@ def test_synthesizer_records_only_rows_the_model_saw(monkeypatch):
 
     monkeypatch.setattr(llm, "call_with_tool", fake_llm)
     notes = [{"id": f"n{i}", "type": "fyi", "text": "t"} for i in range(100)]
-    out = asyncio.run(synthesizer.synthesize(notes=notes, context=[]))
+    out = asyncio.run(synthesizer.synthesize(notes=notes, documents=[]))
     assert len(out.note_ids) == synthesizer.MAX_INPUT_ROWS
     assert out.document["themes"] == ["a"]  # JSON-string list is repaired
 

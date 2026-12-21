@@ -47,6 +47,26 @@ scripts/check_schema.py     compares the live schema against what the code expec
 tests/                      pytest suite (no database or network needed)
 ```
 
+## Glossary
+
+The same few things go by several names in older code and docs. These are the names used now.
+
+| Word | Table or type | Meaning |
+|---|---|---|
+| project | `projects`, `project_members` | A team's space. Everything below belongs to one, and only its members can see it. |
+| document | `project_context` | One Slack thread, Drive file or Notion page, copied in by a sync. Older names say "context" for these. |
+| passage | `document_chunks` | A piece of a document with its embedding. Search matches passages, then shows their documents. |
+| note | `meeting_notes` | A decision, action item, blocker, mention or fyi that the voice agent took from a meeting. |
+| search result | `ContextItem` | What `/context/query` returns: a note or a document, best first. |
+| run | `generation_runs` | One sync (`kind` ingest) or one plan (`kind` plan). Its `progress` is the live log the page shows. |
+| plan | `knowledge_documents`, `plan_items`, `plan_item_sources` | The week's summary, the items drawn from it, and the notes and documents each item cites. |
+| action | `generated_actions` | A draft for a plan item: a Linear ticket, a GitHub PR or a Devin task. Only GitHub ones can be executed. |
+| fix job | `fix_jobs` | The queued work of executing a GitHub action, in two stages: `write` and `ci`. |
+| correction | | A commit pushed to the PR after a check failed. The code calls it a repair. |
+| Hyperspell user | `projects.hyperspell_user_id` | The id Hyperspell knows a project by (`pri-<project id>`). Its Slack, Drive and Notion connections hang off it. |
+
+To follow a request through the code, see the [walkthrough](../docs/walkthrough.md).
+
 ## Endpoints
 
 Every endpoint except `/health` needs a signed-in user's Supabase access token as a bearer token, and anything in a project needs membership of it. Non-members get the same 404 as a project that doesn't exist. `tests/test_access.py` checks the login on every route in the OpenAPI schema, and membership on every route that takes a project.

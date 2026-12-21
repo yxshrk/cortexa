@@ -2,7 +2,8 @@
 
 For each item we ask the model to propose at most one of each action type:
   - linear_ticket  — payload: { title, description, priority, labels[] }
-  - github_pr      — payload: { title, body, branch, base, files_to_touch[] }
+  - github_pr      — payload: { title, body, files_to_touch[] }; the branch is
+                     named when the fix runs (``code_fix.branch_name``)
   - devin_handoff  — payload: { task, files[], acceptance_criteria }
 
 The returned dicts go straight into the ``payload`` jsonb column with
@@ -16,6 +17,7 @@ import logging
 from typing import Any
 
 from services import llm
+from services.progress import EmitFn
 
 log = logging.getLogger(__name__)
 
@@ -48,11 +50,9 @@ PAYLOAD_GITHUB: dict[str, Any] = {
     "properties": {
         "title": {"type": "string"},
         "body": {"type": "string"},
-        "branch": {"type": "string"},
-        "base": {"type": "string"},
         "files_to_touch": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["title", "body", "branch"],
+    "required": ["title", "body"],
 }
 
 PAYLOAD_DEVIN: dict[str, Any] = {
@@ -95,7 +95,7 @@ async def draft_actions(
     *,
     item: dict[str, Any],
     code_refs: list[dict[str, Any]],
-    emit: llm.EmitFn | None = None,
+    emit: EmitFn | None = None,
 ) -> list[dict[str, Any]]:
     """Return up to 3 draft action rows (without project_id/plan_item_id/etc)."""
     user_msg = _format_inputs(item, code_refs)

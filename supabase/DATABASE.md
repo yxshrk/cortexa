@@ -1,6 +1,6 @@
 # The Cortexa database
 
-The tables behind Cortexa and who may read or write them. The SQL is the source of truth: `supabase/migration_to_v2.sql`, then the files in `supabase/migrations/` in order.
+The tables behind Cortexa, why they look the way they do, and who may read or write them. For every column, index and policy as they are now, see [`SCHEMA.md`](SCHEMA.md), which is generated from the migrations. The SQL is the source of truth: `supabase/migration_to_v2.sql`, then the files in `supabase/migrations/` in order.
 
 ## ERD
 
@@ -102,12 +102,13 @@ Subscribe with `project_id=eq.<projectId>` where the table has `project_id`:
 
 | Table | UI target |
 |---|---|
-| `meeting_notes` | Inputs -> Meetings |
-| `project_context` | Inputs -> Project Context |
-| `knowledge_documents` | Knowledge Doc |
-| `plan_items` | Knowledge Doc plan items |
-| `generated_actions` | Actions |
-| `generation_runs` | Header status |
+| `meetings` | Meeting Notes: the list of meetings |
+| `meeting_notes` | Meeting Notes: notes as the agent writes them |
+| `project_context` | Connectors: the documents |
+| `generation_runs` | Live progress of syncs (Connectors) and plans (Knowledge Document) |
+| `knowledge_documents` | Knowledge Document |
+| `plan_items` | Knowledge Document, and the group headings on Actions |
+| `generated_actions` | Actions: status, progress and CI results |
 
 `meeting_transcript_chunks` is also in the Realtime publication for audit/debug flows, but the main UI does not need to subscribe to it.
 

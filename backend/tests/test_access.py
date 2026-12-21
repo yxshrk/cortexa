@@ -77,6 +77,19 @@ def test_outsiders_cannot_reach_a_project(client, sb, method, path, kw):
     assert {k: v for k, v in sb.tables.items() if v} == before
 
 
+@pytest.mark.parametrize(("method", "real", "made_up"), [
+    ("DELETE", "/ingest/document/d1", "/ingest/document/d2"),
+    ("POST", "/meetings/m1/end", "/meetings/m2/end"),
+])
+def test_outsiders_cannot_tell_a_real_row_from_a_made_up_one(client, sb, method, real, made_up):
+    sb.tables["project_context"] = [{"id": "d1", "project_id": "p1"}]
+    sb.tables["meetings"] = [{"id": "m1", "project_id": "p1", "status": "live"}]
+    answers = [client.request(method, path, headers=OUTSIDER) for path in (real, made_up)]
+    assert [a.status_code for a in answers] == [404, 404]
+    details = [a.json()["detail"] for a in answers]
+    assert details[0] == details[1].replace("2", "1")  # the same words, only the id differs
+
+
 def test_cached_status_is_not_served_to_outsiders(client):
     params = {"projectId": "p1"}
     assert client.get("/connect/status", params=params, headers=AUTH).status_code == 200

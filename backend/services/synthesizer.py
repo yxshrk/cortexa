@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from services import llm
+from services.progress import EmitFn
 
 log = logging.getLogger(__name__)
 
@@ -81,23 +82,23 @@ def excerpts(texts: list[str]) -> list[str]:
     return out
 
 
-def _format_inputs(notes: list[dict[str, Any]], context: list[dict[str, Any]]) -> str:
+def _format_inputs(notes: list[dict[str, Any]], documents: list[dict[str, Any]]) -> str:
     note_lines = [
         f"- [{n.get('type', 'fyi')}] {_truncate(str(n.get('text', '')), 600)}"
         for n in notes
     ]
-    texts = excerpts([str(c.get("full_text") or c.get("snippet") or "") for c in context])
-    documents = [
-        f"### [{c.get('source')}] {c.get('title') or '(untitled)'}"
-        + (f" ({c.get('author')})" if c.get("author") else "")
+    texts = excerpts([str(d.get("full_text") or d.get("snippet") or "") for d in documents])
+    document_blocks = [
+        f"### [{d.get('source')}] {d.get('title') or '(untitled)'}"
+        + (f" ({d.get('author')})" if d.get("author") else "")
         + f"\n{text}"
-        for c, text in zip(context, texts, strict=True)
+        for d, text in zip(documents, texts, strict=True)
     ]
     parts = []
     if note_lines:
         parts.append("MEETING NOTES (last 7 days):\n" + "\n".join(note_lines))
-    if documents:
-        parts.append("DOCUMENTS (changed in the last 7 days):\n\n" + "\n\n".join(documents))
+    if document_blocks:
+        parts.append("DOCUMENTS (changed in the last 7 days):\n\n" + "\n\n".join(document_blocks))
     if not parts:
         parts.append("(no recent inputs)")
     return "\n\n".join(parts)
@@ -107,24 +108,24 @@ def _format_inputs(notes: list[dict[str, Any]], context: list[dict[str, Any]]) -
 class Synthesis:
     document: dict[str, Any]
     note_ids: list[str]  # meeting_notes rows the model actually saw
-    context_ids: list[str]  # project_context rows the model actually saw
+    document_ids: list[str]  # project_context rows the model actually saw
 
 
 async def synthesize(
     *,
     notes: list[dict[str, Any]],
-    context: list[dict[str, Any]],
-    emit: llm.EmitFn | None = None,
+    documents: list[dict[str, Any]],
+    emit: EmitFn | None = None,
 ) -> Synthesis:
     """Synthesize the newest ``MAX_INPUT_ROWS`` notes and documents.
 
     Raises if the LLM call fails or returns unusable output.
     """
     shown_notes = notes[:MAX_INPUT_ROWS]
-    shown_context = context[:MAX_INPUT_ROWS]
+    shown_documents = documents[:MAX_INPUT_ROWS]
     out = await llm.call_with_tool(
         system=SYSTEM,
-        user=_format_inputs(shown_notes, shown_context),
+        user=_format_inputs(shown_notes, shown_documents),
         tool_name=TOOL_NAME,
         tool_description="Emit a structured weekly knowledge document.",
         tool_schema=TOOL_SCHEMA,
@@ -140,7 +141,7 @@ async def synthesize(
             "open_questions": _as_jsonable_list(out.get("open_questions")),
         },
         note_ids=[str(n["id"]) for n in shown_notes if n.get("id")],
-        context_ids=[str(c["id"]) for c in shown_context if c.get("id")],
+        document_ids=[str(d["id"]) for d in shown_documents if d.get("id")],
     )
 
 

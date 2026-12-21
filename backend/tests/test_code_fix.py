@@ -45,7 +45,7 @@ def ready(sb):
     sb.tables["generated_actions"] = [{
         "id": "0a1b2c3d-4e5f-6789-0000-000000000000", "project_id": "p1", "plan_item_id": "i1",
         "action_type": "github_pr", "status": "draft",
-        "payload": {"title": "Fix Safari login", "body": "It loops.", "branch": "x",
+        "payload": {"title": "Fix Safari login", "body": "It loops.",
                     "files_to_touch": ["src/guess.ts"]}}]
     return sb
 

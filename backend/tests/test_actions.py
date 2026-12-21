@@ -29,7 +29,10 @@ def add(sb, **fields):
 def test_only_project_members_can_execute(client, sb):
     add(sb)
     assert client.post("/actions/a1/execute").status_code == 401
-    assert client.post("/actions/a1/execute", headers=OUTSIDER).status_code == 404
+    answer = client.post("/actions/a1/execute", headers=OUTSIDER)
+    assert answer.status_code == 404
+    # The same words as for an action that doesn't exist: nothing about the project.
+    assert answer.json()["detail"] == "action a1 not found"
 
 
 @pytest.mark.parametrize("kind", ["linear_ticket", "devin_handoff"])

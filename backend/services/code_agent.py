@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 MODEL = "claude-opus-5-5"
 EFFORT = "high"
 MAX_TOKENS = 32_000
+# A turn is one reply from Claude, usually with a few tool calls. 40 is room for
+# a fix that reads many files; the cap stops an agent going round in circles.
 MAX_TURNS = 40
 # If a safety classifier declines a turn, the API retries it on another model.
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -79,7 +81,7 @@ SYSTEM = """You fix issues in a software repository for an engineering team. You
 
 Find the code involved, understand it, and make the smallest complete change that does the task, in the style of the surrounding code. Add or update tests when the repository has tests for that area. Leave unrelated code alone.
 
-The file paths and branch names in the task were guessed before anyone looked at the code, so treat them as hints and check them.
+The file paths in the task were guessed before anyone looked at the code, so treat them as hints and check them.
 
 Before you change what a function, class or type accepts, returns or is called, use find_usages to see who depends on it, and update them too.
 

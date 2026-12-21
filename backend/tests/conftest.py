@@ -170,12 +170,20 @@ class FakeSupabase:
         self.auth = _Auth()
         self.tables: dict[str, list[dict[str, Any]]] = {}
         self.rpcs: dict[str, Callable[[dict[str, Any]], Any]] = {}
+        self.rpcs["append_generation_run_event"] = self._append_event
         # Callables (table, new_row, existing_rows) that may raise to emulate
         # database constraints such as partial unique indexes.
         self.insert_checks: list[Callable[[str, dict, list[dict]], None]] = []
 
     def table(self, name: str) -> _Query:
         return _Query(self, name)
+
+    def _append_event(self, p: dict[str, Any]) -> list:
+        """Like the SQL function: append to a run's progress, keeping the newest."""
+        for run in self.tables.get("generation_runs", []):
+            if run["id"] == p["p_run_id"]:
+                run["progress"] = [*(run.get("progress") or []), p["p_event"]][-p["p_max_events"]:]
+        return []
 
     def rpc(self, name: str, params: dict[str, Any]) -> _Rpc:
         return _Rpc(self.rpcs.get(name), name, params)
